@@ -84,14 +84,15 @@ check("gate names are unique per problem", () => {
   }
 });
 
-check("public problem view never carries the hidden gates or baseline", () => {
+check("public problem view never carries gate inputs/expected or baseline", () => {
   for (const p of PROBLEMS) {
     const pub = publicProblem(p) as unknown as Record<string, unknown>;
     assert.equal("gates" in pub, false, p.id);
     assert.equal("baselineCode" in pub, false, p.id);
     // Practice cases expose their expectations on purpose (they are
-    // public); the hidden gate list must not be reconstructible: the
-    // public view carries gate *names* only.
+    // public); the match gates must not be reconstructible from the
+    // public view: it carries gate *names* only, while inputs and
+    // expected values stay on the trusted side during a match.
     assert.deepEqual(pub.gateNames, p.gates.map((g) => g.name));
   }
 });

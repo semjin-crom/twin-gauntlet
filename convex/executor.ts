@@ -93,6 +93,20 @@ export const claim = internalMutation({
         });
         return null;
       }
+      if (room.status !== "preparing" && room.status !== "running") {
+        // Orphaned run: its room was voided (or otherwise resolved)
+        // while this run sat queued — the sweep's per-room cleanup
+        // normally retires these together with the room, but claim
+        // must never execute a run for a room that is no longer live,
+        // whatever order the cleanup took (final audit Major-6).
+        // Discard it instead of spending a sandbox on a dead match.
+        await ctx.db.patch("runs", run._id, {
+          status: "infra_error",
+          infraError: "Room was resolved before this run could execute.",
+          finishedAt: now,
+        });
+        return null;
+      }
       const problem = getProblem(room.problemId);
       const sub = await ctx.db
         .query("submissions")
@@ -183,16 +197,13 @@ export const reportMatchRun = internalMutation({
   args: {
     runId: v.id("runs"),
     sandboxId: v.optional(v.string()),
-    claimEpoch: v.optional(v.number()),
+    claimEpoch: v.number(),
     results: v.array(gateResult),
   },
   handler: async (ctx, args) => {
     const run = await ctx.db.get("runs", args.runId);
     if (!run || run.status !== "claimed") return { ignored: true };
-    if (
-      args.claimEpoch !== undefined &&
-      run.claimedAt !== args.claimEpoch
-    ) {
+    if (run.claimedAt !== args.claimEpoch) {
       // Stale generation: the lease expired and the run was re-claimed.
       return { ignored: true };
     }
@@ -248,16 +259,13 @@ export const reportMatchRun = internalMutation({
 export const reportPractice = internalMutation({
   args: {
     practiceId: v.id("practiceRuns"),
-    claimEpoch: v.optional(v.number()),
+    claimEpoch: v.number(),
     results: v.array(gateResult),
   },
   handler: async (ctx, args) => {
     const run = await ctx.db.get("practiceRuns", args.practiceId);
     if (!run || run.status !== "claimed") return { ignored: true };
-    if (
-      args.claimEpoch !== undefined &&
-      run.claimedAt !== args.claimEpoch
-    ) {
+    if (run.claimedAt !== args.claimEpoch) {
       return { ignored: true };
     }
     const problem = getProblem(run.problemId);
@@ -312,7 +320,7 @@ export const reportInfra = internalMutation({
   args: {
     runId: v.optional(v.id("runs")),
     practiceId: v.optional(v.id("practiceRuns")),
-    claimEpoch: v.optional(v.number()),
+    claimEpoch: v.number(),
     message: v.string(),
   },
   handler: async (ctx, args) => {
@@ -321,10 +329,7 @@ export const reportInfra = internalMutation({
     if (args.runId) {
       const run = await ctx.db.get("runs", args.runId);
       if (!run || run.status !== "claimed") return { ignored: true };
-      if (
-        args.claimEpoch !== undefined &&
-        run.claimedAt !== args.claimEpoch
-      ) {
+      if (run.claimedAt !== args.claimEpoch) {
         return { ignored: true };
       }
       await ctx.db.patch("runs", run._id, {
@@ -339,10 +344,7 @@ export const reportInfra = internalMutation({
     if (args.practiceId) {
       const run = await ctx.db.get("practiceRuns", args.practiceId);
       if (!run || run.status !== "claimed") return { ignored: true };
-      if (
-        args.claimEpoch !== undefined &&
-        run.claimedAt !== args.claimEpoch
-      ) {
+      if (run.claimedAt !== args.claimEpoch) {
         return { ignored: true };
       }
       await ctx.db.patch("practiceRuns", run._id, {

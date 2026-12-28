@@ -1051,9 +1051,10 @@ export default function Room({
               per-gate times are the functions&rsquo; own, and
               &ldquo;Execution&rdquo; is each lane&rsquo;s run as the arena
               clocked it — from the moment the executor claimed the lane
-              to the moment it reported back. Sandbox creation overlaps
-              the claim, and deletion happens after the report; neither
-              is inside the number. The gate-by-gate presentation on this
+              to the moment it reported back. Sandbox creation happens
+              inside that window (the executor builds the sandbox after
+              claiming the lane); deletion happens after the report, so
+              it is not counted. The gate-by-gate presentation on this
               page is slower than the run by design. The match is decided by
               gates passed only; equal gates are a draw.
             </p>

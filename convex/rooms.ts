@@ -167,13 +167,22 @@ const PRESET_DAILY_CAP = 100;
 async function newestPresetRoom(
   ctx: { db: DatabaseReader },
 ): Promise<Doc<"rooms"> | null> {
+  // Only a preset match still in flight is a dedupe target. A
+  // finished one must NOT swallow the next click: the preset match
+  // is the judges' main path, and after a verdict the button has to
+  // start a fresh live match, not reopen the carved record as if it
+  // were still running (final audit R-1 — the finished-inclusive
+  // dedupe was a regression introduced by the Major-8 throttle).
+  // The scan takes a wide window per status: a narrow take() here
+  // let a burst of non-preset rooms push the newest preset out of
+  // the window and silently defeat the dedupe (audit Major-8 note).
   let newest: Doc<"rooms"> | null = null;
-  for (const status of ["waiting", "preparing", "running", "finished"] as const) {
+  for (const status of ["waiting", "preparing", "running"] as const) {
     const rooms = await ctx.db
       .query("rooms")
       .withIndex("by_status_created", (q) => q.eq("status", status))
       .order("desc")
-      .take(5);
+      .take(100);
     for (const room of rooms) {
       if (room.mode !== "preset") continue;
       if (!newest || room.createdAt > newest.createdAt) newest = room;
@@ -196,8 +205,10 @@ export const createPresetMatch = mutation({
     if (!problem) throw new Error("Unknown problem.");
     const recent = await newestPresetRoom(ctx);
     if (recent && Date.now() - recent.createdAt < PRESET_DEDUPE_MS) {
-      // A preset match was just started (or just carved): send this
-      // click to the same room instead of spending another match.
+      // A preset match is in flight right now: send this click to
+      // the same room instead of spending another match. Finished
+      // rooms never reach this branch (see newestPresetRoom), so a
+      // click after a verdict starts a new match.
       return { code: recent.code };
     }
     const presetCount = await bumpDailyCounter(ctx, "preset");

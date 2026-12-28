@@ -32,7 +32,10 @@ gates each. Gate names are public. Gate inputs are the function's
 arguments — the sandbox receives them at run time, but the page
 never displays them during a match; they join the record when it is
 carved. Expected outputs are compared only on the Convex side and
-never enter a sandbox, the executor, or the browser. Per-gate
+never enter a sandbox or the executor. The browser receives an
+expected output only after the verdict is carved, and then only for
+the one gate where the match turned, as part of the public record.
+Per-gate
 function times are shown for reference only; the verdict is gates
 passed, nothing else.
 
@@ -76,7 +79,8 @@ per day; sandbox network blocked; sandboxes always deleted.
   imports (sandbox creation with the network block, proxy wiring),
   plus the feasibility-spike harness it grew out of. See
   `spike/README.md`.
-- `tests/` — pure-logic tests for problems and sandbox protocol.
+- `tests/` — pure-logic tests for the match logic and the problem
+  definitions.
 - `scripts/verify-match.mts` — end-to-end verification against a
   live deployment (baseline draw, duel, lane-swapping rematch,
   practice, preset).

@@ -64,6 +64,25 @@ export const sweep = internalMutation({
         });
         const room = await ctx.db.get("rooms", run.roomId);
         if (room && (room.status === "preparing" || room.status === "running")) {
+          // Retire the room's other unfinished runs in the same
+          // pass: voiding the room alone used to strand a queued
+          // sibling, which a later claim could then pick up and
+          // execute for a match that no longer exists (final audit
+          // Major-6). The claim-side status check is the second
+          // lock; this cleanup keeps the record itself consistent.
+          const siblings = await ctx.db
+            .query("runs")
+            .withIndex("by_room", (q) => q.eq("roomId", room._id))
+            .collect();
+          for (const sibling of siblings) {
+            if (sibling.status === "queued" || sibling.status === "claimed") {
+              await ctx.db.patch("runs", sibling._id, {
+                status: "infra_error",
+                infraError: "Match voided by the arena sweep.",
+                finishedAt: now,
+              });
+            }
+          }
           await ctx.db.patch("rooms", room._id, {
             status: "invalid",
             invalidKind: "infra",

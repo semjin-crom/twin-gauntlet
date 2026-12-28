@@ -74,6 +74,12 @@ http.route({
     } catch {
       return json({ error: "bad json" }, 400);
     }
+    // Reports must carry the claim epoch they were handed at claim
+    // time (final audit Major-7): an epoch-less report is refused
+    // here instead of passing the generation fence unchecked.
+    if (typeof body.claimEpoch !== "number") {
+      return json({ error: "missing claimEpoch" }, 400);
+    }
     if (body.infraError) {
       await ctx.runMutation(internal.executor.reportInfra, {
         runId: body.runId as never,

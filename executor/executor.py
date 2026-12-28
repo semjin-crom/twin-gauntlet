@@ -15,7 +15,7 @@ is in the child environment (never the real key, never logged):
     executor.py
 
 Environment:
-  TG_CONVEX_SITE     Convex site URL (default: the dev deployment)
+  TG_CONVEX_SITE     Convex site URL (default: the production deployment)
   TG_EXECUTOR_TOKEN  bridge token matching the deployment's EXECUTOR_TOKEN
   TG_POLL_SEC        idle poll interval (default 2)
 """
@@ -38,7 +38,7 @@ from spike import build_client, create_sandbox, patch_sandbox_proxy  # noqa: E40
 
 import httpx  # noqa: E402
 
-SITE = os.environ.get("TG_CONVEX_SITE", "https://outgoing-snail-557.convex.site")
+SITE = os.environ.get("TG_CONVEX_SITE", "https://next-leopard-636.convex.site")
 TOKEN = os.environ.get("TG_EXECUTOR_TOKEN", "")
 POLL_SEC = float(os.environ.get("TG_POLL_SEC", "2"))
 CODE_RUN_TIMEOUT_SEC = 20
@@ -143,7 +143,13 @@ VALUE_JSON_MAX = 2000
 def sanitize_error_name(name) -> str | None:
     if not name:
         return None
-    name = str(name)[:ERROR_NAME_MAX]
+    try:
+        name = str(name)[:ERROR_NAME_MAX]
+    except (RecursionError, ValueError):
+        # A forged result line can carry a pathologically nested
+        # "error" value whose repr itself blows the stack; that is a
+        # broken result line, not an arena fault (audit C-2 (a)).
+        return None
     if name in RESERVED_ERROR_NAMES:
         return f"{name} (in code)"
     return name
@@ -154,18 +160,82 @@ def is_timeout_error(e: Exception) -> bool:
     return "408" in text or "timeout" in text.lower()
 
 
+class SandboxGoneError(Exception):
+    """The sandbox for this run ceased to exist mid-flight (deleted,
+    stopped, OOM-killed): a code-side abnormal end, not an arena
+    fault. Raised out of run_one_gate; execute_job turns this gate
+    and every remaining gate of the run into LoadError failures and
+    reports them normally, so the match is decided, not voided
+    (final audit C-2 (b))."""
+
+
+def is_sandbox_gone_error(e: Exception) -> bool:
+    """True when a code_run failure says the sandbox itself is gone.
+
+    Measured shapes (2026-12-28, live probe): a deleted sandbox makes
+    code_run raise NotFoundException carrying Daytona error code
+    SANDBOX_NOT_FOUND; a stopped one raises BadRequestException with
+    SANDBOX_NOT_RUNNING. Submitted code can bring this about (e.g. by
+    exhausting the sandbox's memory until Daytona stops it), so these
+    are classified as the code's own abnormal end. Everything else
+    from the API — auth, rate limits, 5xx, transport failures — stays
+    an infra error: the arena, not the code, failed."""
+    text = f"{type(e).__name__}: {e}"
+    lowered = text.lower()
+    return (
+        "sandbox_not_found" in lowered
+        or "sandbox_not_running" in lowered
+        or "sandbox not found" in lowered
+        or "is the sandbox started" in lowered
+        or type(e).__name__ == "NotFoundException"
+    )
+
+
+# A gate's function time is measured inside the sandbox around the
+# call itself, so it can never legitimately reach the code_run budget
+# (the whole run, loading included, dies at that budget). Anything
+# outside [0, MS_MAX_MS] on a result line is a forged or broken line,
+# not a timing.
+MS_MAX_MS = CODE_RUN_TIMEOUT_SEC * 1000
+
+
+def validated_ms(value) -> float | None:
+    """Return `value` as a plausible function time, or None.
+
+    Exception-safe by construction (final audit C-2 (a)): a forged
+    marker line carrying a 10**400-class JSON integer used to reach
+    math.isfinite / float() outside any guard and raise OverflowError
+    in the validation itself, which execute_job's catch then reported
+    as an arena fault — the code could void its own losing match.
+    Huge ints, non-finite floats, negatives and over-budget values
+    are all rejected here without raising."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        ms = float(value)
+    except (OverflowError, ValueError):
+        return None
+    if not math.isfinite(ms) or ms < 0 or ms > MS_MAX_MS:
+        return None
+    return ms
+
+
 def run_one_gate(sandbox, code: str, function_name: str, arg) -> dict:
-    """One code_run for one gate. Code-side failures come back in-band;
-    only API-level problems raise (timeout is converted to a gate
-    failure, everything else propagates as an infra error).
+    """One code_run for one gate. Code-side failures come back in-band
+    or are converted here; only API-level problems raise (timeout is
+    converted to a gate failure, a vanished sandbox raises
+    SandboxGoneError, everything else propagates as an infra error).
 
     The result is read from the LAST stdout line carrying
     RESULT_MARKER — never from an unmarked line, so a bare JSON line
     printed by the submitted code (with or without a following
     sys.exit) is ignored. Every field of the marked line is validated
-    before it is reported: a non-finite `ms` or an oversized
+    before it is reported: an implausible `ms` or an oversized
     `valueJson` makes the gate a code-side failure, not a poisoned
-    report (audit C-2)."""
+    report (audit C-2). The validation itself never raises: parsing
+    is guarded against RecursionError (deeply nested forged JSON) and
+    the timing goes through validated_ms, so a hostile line cannot
+    crash its way into an arena fault (final audit C-2 (a))."""
     src = RUNNER.format(
         code=code,
         fname=json.dumps(function_name),
@@ -178,6 +248,8 @@ def run_one_gate(sandbox, code: str, function_name: str, arg) -> dict:
     except Exception as e:  # noqa: BLE001
         if is_timeout_error(e):
             return {"valueJson": None, "errorName": "Timeout", "functionMs": 0.0}
+        if is_sandbox_gone_error(e):
+            raise SandboxGoneError(str(e)[:200]) from e
         raise
     lines = [ln for ln in (resp.result or "").splitlines() if ln.strip()]
     marked = [ln for ln in lines if ln.strip().startswith(RESULT_MARKER)]
@@ -187,19 +259,16 @@ def run_one_gate(sandbox, code: str, function_name: str, arg) -> dict:
         return {"valueJson": None, "errorName": "LoadError", "functionMs": 0.0}
     try:
         parsed = json.loads(marked[-1].strip()[len(RESULT_MARKER):])
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError, OverflowError):
         return {"valueJson": None, "errorName": "LoadError", "functionMs": 0.0}
     if not isinstance(parsed, dict) or "error" not in parsed:
         return {"valueJson": None, "errorName": "LoadError", "functionMs": 0.0}
-    ms = parsed.get("ms")
-    if (
-        not isinstance(ms, (int, float))
-        or isinstance(ms, bool)
-        or not math.isfinite(ms)
-    ):
-        # Python's json parser accepts Infinity/NaN literals; a forged
-        # line carrying one used to make the Convex report fail and
-        # void the match. Treat it as a broken result instead.
+    ms = validated_ms(parsed.get("ms"))
+    if ms is None:
+        # Python's json parser accepts Infinity/NaN literals and
+        # arbitrary-precision integers; a forged line carrying one
+        # used to make the Convex report fail (or crash validation)
+        # and void the match. Treat it as a broken result instead.
         return {"valueJson": None, "errorName": "LoadError", "functionMs": 0.0}
     value_json = parsed.get("valueJson")
     if value_json is not None and (
@@ -208,12 +277,12 @@ def run_one_gate(sandbox, code: str, function_name: str, arg) -> dict:
         return {
             "valueJson": None,
             "errorName": "OversizedResult",
-            "functionMs": float(ms),
+            "functionMs": ms,
         }
     return {
         "valueJson": value_json,
         "errorName": sanitize_error_name(parsed.get("error")),
-        "functionMs": float(ms),
+        "functionMs": ms,
     }
 
 
@@ -259,10 +328,31 @@ def execute_job(client, job: dict) -> None:
                 "sandbox created without network_block_all; refusing to run"
             )
         patch_sandbox_proxy(sandbox)
-        results = [
-            run_one_gate(sandbox, job["code"], job["functionName"], arg)
-            for arg in job["inputs"]
-        ]
+        results = []
+        sandbox_gone = False
+        for arg in job["inputs"]:
+            if sandbox_gone:
+                # The sandbox died on an earlier gate; the remaining
+                # gates never ran. They fail as LoadError so the match
+                # is still decided on the gates that did run.
+                results.append(
+                    {"valueJson": None, "errorName": "LoadError", "functionMs": 0.0}
+                )
+                continue
+            try:
+                results.append(
+                    run_one_gate(sandbox, job["code"], job["functionName"], arg)
+                )
+            except SandboxGoneError as gone:
+                print(
+                    f"[executor] {kind}: sandbox vanished mid-run ({gone}); "
+                    "remaining gates fail as LoadError",
+                    flush=True,
+                )
+                sandbox_gone = True
+                results.append(
+                    {"valueJson": None, "errorName": "LoadError", "functionMs": 0.0}
+                )
         if report_results({**target, "sandboxId": sandbox.id, "results": results}):
             print(f"[executor] {kind} done: {len(results)} gates", flush=True)
         else:

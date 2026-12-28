@@ -4,11 +4,13 @@
 // pre-submission audit, Major-3): gate *inputs* are the function's
 // arguments, so they are handed to the executor and into the sandbox —
 // submitted code cannot run without them. Gate *expected values* never
-// leave this side: the browser never receives them, the executor never
-// sees them, and they never enter a sandbox. The executor returns raw
-// values; the trusted side compares them against `expected` in
-// convex/executor.ts. The browser is shown gate names only until the
-// record is carved. (This file ships in the public repo, so the gate
+// leave this side while a match is live: the executor never sees them
+// and they never enter a sandbox. The executor returns raw values; the
+// trusted side compares them against `expected` in convex/executor.ts.
+// The browser is shown gate names only until the record is carved —
+// after the verdict, getRoom includes the expected value of the single
+// gate where the match turned, as part of the public record. (This
+// file ships in the public repo, so the gate
 // set is public as source; the arena's claim is about what the live
 // system discloses and when, not about the source being secret.)
 //
