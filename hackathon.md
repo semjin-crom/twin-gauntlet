@@ -65,7 +65,10 @@ inside Convex and never enter a sandbox or the executor.
   settles it as an arena fault instead of starting another
   gate (the cap is a gate-boundary check, not an interrupt:
   a gate or report already in flight at the cap still lands,
-  so a run can settle normally just past it) — and a worker
+  and the same-gate retry after a disappearance starts from
+  inside the gate loop without a fresh budget check, so it
+  can begin just past the cap too — either way a run can
+  settle normally just past it) — and a worker
   that dies outright leaves runs that
   become reclaimable within one lease of the last renewal.
   Sandbox creation fails closed — if the network block were
@@ -93,7 +96,8 @@ inside Convex and never enter a sandbox or the executor.
   running the match again in the same room (the retry the
   arena offers for an arena-fault void) clears the old runs
   and the void with them, a rematch instead starts a new room
-  and leaves this one untouched, and voided matches never join
+  and keeps this room's verdict and runs (it only records the
+  new room's id here), and voided matches never join
   the public record list); the retry runs in a fresh
   sandbox, so code whose behaviour depends on files
   accumulated inside its first sandbox is not re-run
@@ -187,8 +191,10 @@ inside Convex and never enter a sandbox or the executor.
   now a liveness deadline instead of an execution budget:
   the worker renews its claim every 30 s under the epoch it
   was handed, the server reclaims a run only when renewals
-  stop, and every phase is individually time-bounded (Convex
-  calls 30 s, Daytona calls finitely capped, the report
+  stop, and individual calls carry their own timeouts (Convex
+  calls 30 s, Daytona calls a connect/read pair on the
+  client's pool — per-call connect and read waits, not a
+  deadline for a whole operation — and the report
   retried at most 3 times), with a 600-second per-run hard
   cap past which the worker settles the run as an arena fault
   rather than hold the claim. The report route now also
@@ -210,24 +216,50 @@ inside Convex and never enter a sandbox or the executor.
   error is corrected wherever it appeared (README, this file,
   the worker's source): running a match again does not happen
   by rematch — a rematch starts a new room and leaves the old
-  one untouched; what clears a voided room's old runs is the
+  room's verdict and runs; what clears a voided room's old runs is the
   same-room retry the arena offers for an arena-fault void.
-  (2) The finite-time bound on Daytona calls is now
-  unconditional in code, not just in prose: the pool timeout
-  is installed whether or not a proxy is configured, a failed
-  toolbox patch is reported instead of swallowed, and the
-  worker refuses a sandbox whose toolbox client it could not
-  patch rather than run it unbounded. (3) The remaining
+  (2) The per-call timeouts on Daytona calls are now
+  installed on every route in code, not just in prose: the
+  pool timeout is installed whether or not a proxy is
+  configured, a failed toolbox patch is reported instead of
+  swallowed, and the worker refuses a sandbox whose toolbox
+  client it could not patch rather than run it without them.
+  (3) The remaining
   absolutes are qualified to match the code: the finishing
   sandbox's deletion is attempted (not asserted), the worker's
   stale lease-arithmetic comments now describe the renewal
   contract, and the 600-second cap is stated as the
   gate-boundary check it is — a gate or report in flight at
   the cap still lands. (4) The classification's documented
-  widths now match the implementation exactly: the "(408)"
+  widths now match the implementation: the "(408)"
   mark is anchored to the start of the exception's own string
   form (a prefix, as documented, not a substring anywhere in
   the text), and the sandbox-gone matcher's platform shape
   requires an HTTP status, with the wider module-based branch
   removed; every measured shape was re-probed live after the
-  tightening and still reaches its branch.
+  tightening and still reaches its branch. The matchers
+  remain heuristics over the exception's rendered text —
+  substring tests gated on the shapes above, not comparisons
+  of structured fields — and the wording now says so.
+- **2026-12-29 — Spot-check wording follow-up.** The final
+  spot-check of the entry above returned a go from most seats
+  and a conditional go from one, whose remaining conditions
+  were wording only; all are now applied, with no behaviour
+  change. (1) The Daytona timeouts are described as what they
+  are — per-call connect/read timeouts bounding each call's
+  waits, installed on every route — not as a deadline for a
+  whole operation: waits or retries inside the SDK sit
+  outside them, and no Daytona operation is guaranteed to
+  return within a fixed wall-clock time. (2) The 600-second
+  cap's statement now covers the widest path that straddles
+  it: the same-gate retry after a disappearance starts from
+  inside the gate loop without a fresh budget check, so it
+  can begin just past the cap and run to settlement, which
+  counts only while the run's state and claim epoch are
+  still valid. (3) The error classification is described at
+  its actual width: heuristics over the exception's rendered
+  text (substring tests gated on the measured shapes), not
+  strict comparisons of structured fields. (4) The rematch
+  sentence is narrowed to what the code does: a rematch
+  keeps the old room's verdict and runs and only records the
+  new room's id there.

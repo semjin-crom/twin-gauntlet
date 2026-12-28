@@ -206,10 +206,15 @@ def is_timeout_error(e: Exception) -> bool:
     timeout, the toolbox client raises ApiException with
     status == 408 and a body carrying "code":
     "PROCESS_EXECUTION_TIMEOUT" (the exception's own string form
-    opens with "(408)"). The matcher keys on exactly those
-    measured marks — the status attribute, the "(408)" at the
-    very start of the exception's own string form, or the
-    daemon's error code — and NOT on the loose substrings the
+    opens with "(408)"). The matcher is a heuristic keyed on
+    those measured marks — the status attribute (an exact
+    comparison), the "(408)" at the very start of the
+    exception's own string form (an anchored prefix), or the
+    daemon's error code (a case-insensitive substring test
+    over the exception's full rendered text, NOT a comparison
+    of a structured field: an unrelated error that merely
+    quotes the code string would match that branch too) — and
+    NOT on the loose substrings the
     first version used ("408" anywhere, "timeout" anywhere),
     nor on "(408)" appearing anywhere later in the text: a
     nested message that merely quoted those bytes could
@@ -252,8 +257,9 @@ class SandboxGoneError(Exception):
     on the room's record while the room stands — running the
     match again in the same room (the retry the arena offers for
     an arena-fault void) clears the old runs and the void with
-    them, a rematch instead starts a new room and leaves this
-    one untouched, and voided matches never join the
+    them, a rematch instead starts a new room and keeps this
+    room's verdict and runs (it only records the new room's id
+    here), and voided matches never join the
     public record list. (final audit C-2 (b); retry rule per
     the diff audit's conditions, unattributable-loss rule per
     the final-confirmation audit's late-arriving review.)"""
@@ -285,19 +291,30 @@ class SandboxGoneError(Exception):
 #     hourly sweep's 30-minute backstop sits above all of this
 #     (the hard cap below keeps any single attempt far under
 #     it).
-#   - Every phase is individually time-bounded, so no phase can
-#     hang forever: Convex calls carry httpx's 30 s timeout,
-#     Daytona calls carry the pool timeouts set in
-#     spike.patch_proxy (connect 10 s, read 120 s — installed
-#     whether or not a proxy is configured, and a sandbox whose
-#     toolbox client cannot be patched is refused rather than
-#     run unbounded), the report
-#     retries at most 3 times, and execute_job hard-caps a run
-#     at RUN_HARD_CAP_SEC — past it the worker stops renewing
-#     and settles the run as an arena fault instead of holding
-#     the claim. The cap is checked at gate boundaries, so a
-#     gate or report already in flight when the budget runs out
-#     still lands: a run can settle normally just past the cap.
+#   - Individual calls carry timeouts, so a single call's
+#     connect/read waits cannot hang forever: Convex calls
+#     carry httpx's 30 s timeout, Daytona calls carry the pool
+#     timeouts set in spike.patch_proxy (connect 10 s, read
+#     120 s — installed whether or not a proxy is configured,
+#     and a sandbox whose toolbox client cannot be given those
+#     timeouts is refused rather than run without them), and
+#     the report retries at most 3 times. Those timeouts bound
+#     each call's waits, not a whole operation: waits or
+#     retries inside the SDK sit outside them, and no Daytona
+#     operation is guaranteed to return within a fixed
+#     wall-clock time — the renewal above and the hard cap
+#     below are what bound a run as a whole. execute_job
+#     hard-caps a run at RUN_HARD_CAP_SEC — past it the worker
+#     stops renewing and settles the run as an arena fault
+#     instead of holding the claim. The cap is checked at gate
+#     boundaries, so a gate or report already in flight when
+#     the budget runs out still lands: a run can settle
+#     normally just past the cap. The same-gate retry after a
+#     disappearance is wider still: it starts from inside the
+#     gate loop (fresh sandbox, same gate, then the report)
+#     without a fresh budget check, so it can begin just past
+#     the cap and run to settlement — which counts only while
+#     the run's state and epoch are still valid.
 # The retry cap below is a cost bound, not a lease bound: one
 # absorbed disappearance keeps a run's honest worst case at
 # 8 code_runs (160 s at the 20 s cap) + 2 creations, and keeps
@@ -337,8 +354,11 @@ def is_sandbox_gone_error(e: Exception) -> bool:
         same physical event produced the 404 shape when the
         deletion landed between gates and the 502 shape when it
         landed mid-request).
-    The matcher keys on those measured shapes and nothing wider:
-    the two SANDBOX_* error-code strings, on a platform-shaped
+    The matcher is a heuristic over the exception's rendered
+    text, keyed on those measured shapes and nothing wider:
+    the two SANDBOX_* error-code strings (substring tests over
+    the full text, not comparisons of a structured code
+    field), on a platform-shaped
     exception (one carrying an HTTP status, as every Daytona API
     exception does — a bare code string quoted by some other
     error does not match); a NotFoundException whose text ties
@@ -393,11 +413,11 @@ def open_sandbox(client):
     fresh-sandbox retry after a sandbox-gone failure.
 
     The sandbox is likewise refused when its toolbox client could
-    not be proxy-patched: unpatched, its calls carry no read
-    timeout and the per-run time contract's "every Daytona call
-    is finitely bounded" would not hold for this sandbox (final
-    diff-confirmation audit, condition 3 — the patch failure used
-    to be swallowed inside spike.patch_sandbox_proxy)."""
+    not be proxy-patched: unpatched, its calls carry none of
+    the per-call connect/read timeouts the per-run time contract
+    counts on (final diff-confirmation audit, condition 3 — the
+    patch failure used to be swallowed inside
+    spike.patch_sandbox_proxy)."""
     rec: dict = {}
     sandbox = create_sandbox(client, rec)
     if rec.get("networkBlockAll") is not True:
@@ -601,7 +621,10 @@ class LeaseKeeper(threading.Thread):
     interrupt: a settlement already in flight when the budget
     runs out still lands, and if it lands after the final
     renewal's lease has lapsed, the generation fence keeps it
-    from crossing a newer claim's results.)"""
+    from crossing a newer claim's results. The same-gate retry
+    after a disappearance is not a new gate start through that
+    check either: it begins inside the gate loop without a
+    fresh budget check and can straddle the cap the same way.)"""
 
     def __init__(self, target: dict):
         super().__init__(daemon=True)

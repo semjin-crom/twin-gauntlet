@@ -81,7 +81,8 @@ the browser and the Convex backend never see it.
   room stands — running the match again in the same room (the
   retry the arena offers for an arena-fault void) clears the
   old runs and the void with them, a rematch instead starts a
-  new room and leaves this one untouched, and voided matches
+  new room and keeps this room's verdict and runs (it only
+  records the new room's id here), and voided matches
   never join the public record list); the retry runs
   in a fresh sandbox, so a code whose behaviour depends on
   files accumulated inside its lane's first sandbox is not
@@ -112,18 +113,29 @@ the browser and the Convex backend never see it.
   keeps renewing, a slow run's settlement is accepted whenever
   it lands; a dead worker's runs become reclaimable within one
   lease (240 s) of its last renewal and are recycled by the
-  next claim. Every phase is time-bounded (Convex calls carry
-  a 30 s timeout, Daytona calls are finitely capped — the
-  pool timeout is installed whether or not a proxy is
-  configured, and a sandbox whose toolbox client cannot be
-  patched is refused rather than run unbounded — and the
-  report is retried at most 3 times), and a run is hard-capped
-  at 600 s — the worker checks the budget at each gate
-  boundary and, past it, stops renewing and settles the run as
-  an arena fault instead of starting another gate. The cap is
-  a gate-boundary check, not an interrupt: a final gate, or
-  the report itself, that straddles the 600 s mark still
-  settles normally.
+  next claim. Individual calls carry their own timeouts:
+  Convex calls 30 s, and Daytona calls a connect/read pair
+  (10 s / 120 s) installed on the client's pool whether or
+  not a proxy is configured — a sandbox whose toolbox client
+  cannot be given those timeouts is refused rather than run
+  without them — and the report is retried at most 3 times.
+  Those timeouts bound each call's connect and read waits,
+  not a whole operation: waits or retries inside the SDK sit
+  outside them, and no Daytona operation is guaranteed to
+  return within a fixed wall-clock time. What bounds a run
+  as a whole is the renewal above and the cap here: a run is
+  hard-capped at 600 s — the worker checks the budget at each
+  gate boundary and, past it, stops renewing and settles the
+  run as an arena fault instead of starting another gate. The
+  cap is a gate-boundary check, not an interrupt: a final
+  gate, or the report itself, that straddles the 600 s mark
+  still settles normally. One more path straddles it: if a
+  gate's sandbox vanishes just before the cap, the same-gate
+  retry (fresh sandbox, same gate, then the report) starts
+  from inside the gate loop without a fresh budget check, so
+  it too can begin past the cap and run to settlement — a
+  settlement counts only while the run's state and claim
+  epoch are still valid.
 - The executor heartbeats every 30 s; the lobby shows live status
   and, when no executor is up, offers the latest carved record as a
   clearly labeled replay instead of pretending to run live.

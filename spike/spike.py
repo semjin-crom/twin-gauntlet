@@ -95,13 +95,17 @@ def patch_proxy(api_client) -> None:
     HTTPS_PROXY. The proxy value itself is never printed or recorded.
     The pool carries an explicit timeout (connect 10 s, read 120 s):
     the generated clients default to no read timeout at all, so a
-    platform/proxy hang could park a call forever. The timeout is
-    installed whether or not a proxy is configured — with no proxy,
-    the same Timeout is set on the client's own pool manager — so
-    every Daytona call routed through this patch is finitely
-    bounded (the executor's per-run time contract counts on this;
-    the read bound sits far above the 20 s code-run cap, so it can
-    only fire on a genuine transport hang, never on a slow gate).
+    platform/proxy hang could park a call's read forever. The
+    timeout is installed whether or not a proxy is configured —
+    with no proxy, the same Timeout is set on the client's own
+    pool manager — so every Daytona call routed through this
+    patch carries per-call connect/read timeouts (the executor's
+    per-run time contract counts on this; the read bound sits
+    far above the 20 s code-run cap, so it can only fire on a
+    genuine transport hang, never on a slow gate). The timeouts
+    bound each call's connect and read waits only: they are not
+    a wall-clock deadline for a whole SDK operation, whose
+    internal waits or retries sit outside them.
     (Final diff-confirmation audit, condition 3: the bounded claim
     used to hold only on the proxy branch.)"""
     import urllib3
@@ -134,15 +138,16 @@ def patch_sandbox_proxy(sandbox) -> bool:
     """The toolbox client (code_run etc.) is a second generated client,
     hosted on proxy.app.daytona.io; it needs the same proxy patch.
 
-    Returns True when the toolbox client was patched (and is
-    therefore finitely bounded, per patch_proxy). Returns False —
-    with a loud stderr warning, never silently — when the patch
-    could not be applied (attribute layout differs): the toolbox
-    client then keeps its generated defaults, which carry no read
-    timeout, so its calls are NOT bounded. Callers that rely on
-    the bound must treat False as a refusal (the executor does;
-    see executor.open_sandbox). (Final diff-confirmation audit,
-    condition 3: the failure used to be swallowed whole.)"""
+    Returns True when the toolbox client was patched (and so
+    carries the per-call timeouts, per patch_proxy). Returns
+    False — with a loud stderr warning, never silently — when
+    the patch could not be applied (attribute layout differs):
+    the toolbox client then keeps its generated defaults, which
+    carry no read timeout, so its calls carry no such timeouts.
+    Callers that rely on the timeouts must treat False as a
+    refusal (the executor does; see executor.open_sandbox).
+    (Final diff-confirmation audit, condition 3: the failure
+    used to be swallowed whole.)"""
     try:
         patch_proxy(sandbox.process._api_client.api_client)
     except Exception as e:  # noqa: BLE001 — reported, not swallowed
