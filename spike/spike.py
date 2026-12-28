@@ -95,21 +95,30 @@ def patch_proxy(api_client) -> None:
     HTTPS_PROXY. The proxy value itself is never printed or recorded.
     The pool carries an explicit timeout (connect 10 s, read 120 s):
     the generated clients default to no read timeout at all, so a
-    platform/proxy hang could park a call forever — every Daytona
-    call the executor makes is now finitely bounded (the executor's
-    per-run time contract counts on this; the read bound sits far
-    above the 20 s code-run cap, so it can only fire on a genuine
-    transport hang, never on a slow gate)."""
+    platform/proxy hang could park a call forever. The timeout is
+    installed whether or not a proxy is configured — with no proxy,
+    the same Timeout is set on the client's own pool manager — so
+    every Daytona call routed through this patch is finitely
+    bounded (the executor's per-run time contract counts on this;
+    the read bound sits far above the 20 s code-run cap, so it can
+    only fire on a genuine transport hang, never on a slow gate).
+    (Final diff-confirmation audit, condition 3: the bounded claim
+    used to hold only on the proxy branch.)"""
     import urllib3
 
+    timeout = urllib3.Timeout(connect=10, read=120)
     proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
     if proxy:
         api_client.rest_client.pool_manager = urllib3.ProxyManager(
             proxy,
             cert_reqs="CERT_REQUIRED",
             maxsize=250,
-            timeout=urllib3.Timeout(connect=10, read=120),
+            timeout=timeout,
         )
+    else:
+        api_client.rest_client.pool_manager.connection_pool_kw[
+            "timeout"
+        ] = timeout
 
 
 def build_client():
@@ -121,13 +130,30 @@ def build_client():
     return client
 
 
-def patch_sandbox_proxy(sandbox) -> None:
+def patch_sandbox_proxy(sandbox) -> bool:
     """The toolbox client (code_run etc.) is a second generated client,
-    hosted on proxy.app.daytona.io; it needs the same proxy patch."""
+    hosted on proxy.app.daytona.io; it needs the same proxy patch.
+
+    Returns True when the toolbox client was patched (and is
+    therefore finitely bounded, per patch_proxy). Returns False —
+    with a loud stderr warning, never silently — when the patch
+    could not be applied (attribute layout differs): the toolbox
+    client then keeps its generated defaults, which carry no read
+    timeout, so its calls are NOT bounded. Callers that rely on
+    the bound must treat False as a refusal (the executor does;
+    see executor.open_sandbox). (Final diff-confirmation audit,
+    condition 3: the failure used to be swallowed whole.)"""
     try:
         patch_proxy(sandbox.process._api_client.api_client)
-    except Exception:  # noqa: BLE001 — attribute layout may differ; surface via code_run
-        pass
+    except Exception as e:  # noqa: BLE001 — reported, not swallowed
+        print(
+            "WARNING: toolbox proxy patch failed "
+            f"({type(e).__name__}: {e}); this sandbox's toolbox "
+            "calls are not time-bounded",
+            file=sys.stderr,
+        )
+        return False
+    return True
 
 
 def create_sandbox(client, rec: dict):
@@ -168,7 +194,8 @@ def run_side(client, side: str, code: str, trial_id: str, t_ref: float | None = 
     rec["startOffset_s"] = t0 - ref
     try:
         sandbox = create_sandbox(client, rec)
-        patch_sandbox_proxy(sandbox)
+        if not patch_sandbox_proxy(sandbox):
+            rec["proxyPatchFailed"] = True
         rec["sandboxId"] = sandbox.id
         rec["organizationId"] = sandbox.organization_id
         rec["cpu"] = sandbox.cpu
@@ -245,7 +272,8 @@ def run_scale(client, count: int, stamp: str) -> list[dict]:
         s = now()
         try:
             sb = create_sandbox(client, {})
-            patch_sandbox_proxy(sb)
+            if not patch_sandbox_proxy(sb):
+                errors[i] = "proxy patch failed (toolbox unbounded)"
             created[i] = sb
         except Exception as e:  # noqa: BLE001
             errors[i] = f"{type(e).__name__}: {str(e)[:200]}"

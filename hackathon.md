@@ -31,10 +31,10 @@ shown for reference only and never decides; equal gates are a draw.
   sealing screen before anyone submits; a match the arena voids
   reveals nothing). The record names the Daytona sandbox id each
   lane finished in and each lane's run time — measured from the
-  executor's claim to its report; the finishing sandbox is deleted
-  after the report, and a replaced sandbox's deletion is attempted
-  when it is replaced — so the identical-conditions claim is
-  checkable. When the match was decided, it also calls out
+  executor's claim to its report; the finishing sandbox's deletion
+  is attempted after the report, and a replaced sandbox's deletion
+  is attempted when it is replaced — so the identical-conditions
+  claim is checkable. When the match was decided, it also calls out
   the first gate the two codes parted on: the input, the expected
   output, and what each code actually returned.
 - If the execution worker is down, the lobby says so and offers the
@@ -53,8 +53,9 @@ inside Convex and never enter a sandbox or the executor.
   React front end. An hourly sweep expires stale rooms, starts
   queued matches, and voids matches whose executor never reported.
 - **Daytona** runs the code: each lane starts in one fresh
-  sandbox per match, created, executed and deleted by a small
-  worker that bridges Convex and the Daytona API; if a sandbox
+  sandbox per match, created and executed by a small
+  worker that bridges Convex and the Daytona API and attempts
+  each sandbox's deletion when its lane is done; if a sandbox
   vanishes and its gate is retried, the lane finishes in a
   replacement sandbox and the record names the replacement.
   The worker's claim lease renews while it works — every 30 s,
@@ -62,7 +63,10 @@ inside Convex and never enter a sandbox or the executor.
   out from under a live worker; a run is hard-capped at 600 s
   — checked at each gate boundary, past which the worker
   settles it as an arena fault instead of starting another
-  gate — and a worker that dies outright leaves runs that
+  gate (the cap is a gate-boundary check, not an interrupt:
+  a gate or report already in flight at the cap still lands,
+  so a run can settle normally just past it) — and a worker
+  that dies outright leaves runs that
   become reclaimable within one lease of the last renewal.
   Sandbox creation fails closed — if the network block were
   ever refused, the worker refuses to run the code. The
@@ -86,7 +90,10 @@ inside Convex and never enter a sandbox or the executor.
   limits: a code that could reliably make two sandboxes
   vanish could force voided matches (a void is never a win;
   the void stands on the room's record while the room stands —
-  a rematch clears the old runs, and voided matches never join
+  running the match again in the same room (the retry the
+  arena offers for an arena-fault void) clears the old runs
+  and the void with them, a rematch instead starts a new room
+  and leaves this one untouched, and voided matches never join
   the public record list); the retry runs in a fresh
   sandbox, so code whose behaviour depends on files
   accumulated inside its first sandbox is not re-run
@@ -197,3 +204,30 @@ inside Convex and never enter a sandbox or the executor.
   rather than loose substrings, and the 502 shape
   requires its measured exception type or status alongside
   the Bad Gateway text.
+- **2026-12-29 — Final diff-confirmation follow-up.** The
+  closure audit of the entry above returned a conditional go
+  with four small conditions, all now closed. (1) A factual
+  error is corrected wherever it appeared (README, this file,
+  the worker's source): running a match again does not happen
+  by rematch — a rematch starts a new room and leaves the old
+  one untouched; what clears a voided room's old runs is the
+  same-room retry the arena offers for an arena-fault void.
+  (2) The finite-time bound on Daytona calls is now
+  unconditional in code, not just in prose: the pool timeout
+  is installed whether or not a proxy is configured, a failed
+  toolbox patch is reported instead of swallowed, and the
+  worker refuses a sandbox whose toolbox client it could not
+  patch rather than run it unbounded. (3) The remaining
+  absolutes are qualified to match the code: the finishing
+  sandbox's deletion is attempted (not asserted), the worker's
+  stale lease-arithmetic comments now describe the renewal
+  contract, and the 600-second cap is stated as the
+  gate-boundary check it is — a gate or report in flight at
+  the cap still lands. (4) The classification's documented
+  widths now match the implementation exactly: the "(408)"
+  mark is anchored to the start of the exception's own string
+  form (a prefix, as documented, not a substring anywhere in
+  the text), and the sandbox-gone matcher's platform shape
+  requires an HTTP status, with the wider module-based branch
+  removed; every measured shape was re-probed live after the
+  tightening and still reaches its branch.

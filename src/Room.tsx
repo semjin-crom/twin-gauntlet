@@ -1057,8 +1057,9 @@ export default function Room({
               to the moment it reported back. Sandbox creation happens
               inside that window (the executor builds the sandbox after
               claiming the lane, and a replacement the same way); the
-              finishing sandbox is deleted after the report, so its
-              deletion is not counted, while a replaced sandbox&rsquo;s
+              finishing sandbox&rsquo;s deletion is attempted after the
+              report, so it is not counted, while a replaced
+              sandbox&rsquo;s
               deletion is attempted at replacement time. The gate-by-gate
               presentation on this page is slower than the run by design.
               The match is decided by gates passed only; equal gates are

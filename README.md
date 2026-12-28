@@ -78,8 +78,11 @@ the browser and the Convex backend never see it.
   are stated, not hidden: a code that could reliably make two
   sandboxes vanish could force voided matches (a void is
   never a win; the void stands on the room's record while the
-  room stands — a rematch clears the old runs, and voided
-  matches never join the public record list); the retry runs
+  room stands — running the match again in the same room (the
+  retry the arena offers for an arena-fault void) clears the
+  old runs and the void with them, a rematch instead starts a
+  new room and leaves this one untouched, and voided matches
+  never join the public record list); the retry runs
   in a fresh sandbox, so a code whose behaviour depends on
   files accumulated inside its lane's first sandbox is not
   re-run equivalently, and the retry's outcome can differ
@@ -97,11 +100,11 @@ the browser and the Convex backend never see it.
   executor refuses to run and the match is voided as an arena
   fault rather than executed unisolated. The record also
   carries each lane's run time — measured from the executor's
-  claim to its report. The finishing sandbox is deleted after
-  the report, outside that number; a replaced sandbox's
-  deletion is attempted at replacement time, before the
-  report. So the identical-conditions claim is checkable, not
-  just stated.
+  claim to its report. Deletion of the finishing sandbox is
+  attempted after the report, outside that number; a replaced
+  sandbox's deletion is attempted at replacement time, before
+  the report. So the identical-conditions claim is checkable,
+  not just stated.
 - The claim lease is a liveness deadline, not an execution
   budget: while a run executes, the worker renews its claim
   every 30 s under the epoch it was handed, and the server
@@ -110,11 +113,17 @@ the browser and the Convex backend never see it.
   it lands; a dead worker's runs become reclaimable within one
   lease (240 s) of its last renewal and are recycled by the
   next claim. Every phase is time-bounded (Convex calls carry
-  a 30 s timeout, Daytona calls are finitely capped, the
+  a 30 s timeout, Daytona calls are finitely capped — the
+  pool timeout is installed whether or not a proxy is
+  configured, and a sandbox whose toolbox client cannot be
+  patched is refused rather than run unbounded — and the
   report is retried at most 3 times), and a run is hard-capped
   at 600 s — the worker checks the budget at each gate
   boundary and, past it, stops renewing and settles the run as
-  an arena fault instead of starting another gate.
+  an arena fault instead of starting another gate. The cap is
+  a gate-boundary check, not an interrupt: a final gate, or
+  the report itself, that straddles the 600 s mark still
+  settles normally.
 - The executor heartbeats every 30 s; the lobby shows live status
   and, when no executor is up, offers the latest carved record as a
   clearly labeled replay instead of pretending to run live.
