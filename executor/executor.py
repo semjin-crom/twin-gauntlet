@@ -100,6 +100,35 @@ def report(payload: dict) -> None:
     http_post("/executor/report", payload)
 
 
+# Error names the executor/runner generate themselves. A submitted
+# program can raise an exception class with ANY __name__ (via type()),
+# including these — an in-band name that collides would be
+# indistinguishable from the real thing in the carved record (a user
+# exception named "Timeout" looks exactly like a gate that timed
+# out). In-band collisions are therefore suffixed, and every in-band
+# name is length-capped: a class name is built at runtime, so the
+# 20,000-char code limit does NOT bound it (a multi-MB name would
+# otherwise be stored and shipped to every viewer of the record).
+RESERVED_ERROR_NAMES = {
+    "Timeout",
+    "NoResult",
+    "LoadError",
+    "UnserializableResult",
+    "UnparsableResult",
+    "FunctionMissing",
+}
+ERROR_NAME_MAX = 64
+
+
+def sanitize_error_name(name) -> str | None:
+    if not name:
+        return None
+    name = str(name)[:ERROR_NAME_MAX]
+    if name in RESERVED_ERROR_NAMES:
+        return f"{name} (in code)"
+    return name
+
+
 def is_timeout_error(e: Exception) -> bool:
     text = f"{type(e).__name__}: {e}"
     return "408" in text or "timeout" in text.lower()
@@ -135,7 +164,7 @@ def run_one_gate(sandbox, code: str, function_name: str, arg) -> dict:
         return {"valueJson": None, "errorName": "LoadError", "functionMs": 0.0}
     return {
         "valueJson": parsed.get("valueJson"),
-        "errorName": parsed.get("error"),
+        "errorName": sanitize_error_name(parsed.get("error")),
         "functionMs": float(parsed.get("ms") or 0.0),
     }
 
