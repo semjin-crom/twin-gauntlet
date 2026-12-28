@@ -67,6 +67,12 @@ export default defineSchema({
     sandboxId: v.optional(v.string()),
     createdAt: v.number(),
     claimedAt: v.optional(v.number()),
+    // Claim-lease expiry, extended by the executor's renewals while
+    // it works (executor.renewClaim). claimedAt stays the immutable
+    // generation epoch; this field is the moving deadline the
+    // reclaim check reads. Absent on rows claimed before the field
+    // existed — readers fall back to claimedAt + CLAIM_LEASE_MS.
+    leaseExpiresAt: v.optional(v.number()),
     finishedAt: v.optional(v.number()),
     infraError: v.optional(v.string()),
   })
@@ -98,6 +104,8 @@ export default defineSchema({
     ),
     createdAt: v.number(),
     claimedAt: v.optional(v.number()),
+    // Same claim-lease expiry as runs (see the runs table).
+    leaseExpiresAt: v.optional(v.number()),
     finishedAt: v.optional(v.number()),
     // JSON: [{input, expected, valueJson, errorName, functionMs, passed}]
     // Practice cases are public, so expected values may be stored here.

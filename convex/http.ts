@@ -52,6 +52,38 @@ http.route({
 });
 
 http.route({
+  path: "/executor/renew",
+  method: "POST",
+  handler: httpAction(async (ctx, request) => {
+    if (!authorized(request)) return json({ error: "unauthorized" }, 401);
+    let body: {
+      runId?: string;
+      practiceId?: string;
+      claimEpoch?: number;
+    };
+    try {
+      body = (await request.json()) as typeof body;
+    } catch {
+      return json({ error: "bad json" }, 400);
+    }
+    // Same rule as reports: a renewal must carry its claim epoch,
+    // so only the worker that claimed the run can extend its lease.
+    if (typeof body.claimEpoch !== "number") {
+      return json({ error: "missing claimEpoch" }, 400);
+    }
+    if (!body.runId && !body.practiceId) {
+      return json({ error: "missing target" }, 400);
+    }
+    const result = await ctx.runMutation(internal.executor.renewClaim, {
+      runId: body.runId as never,
+      practiceId: body.practiceId as never,
+      claimEpoch: body.claimEpoch,
+    });
+    return json(result);
+  }),
+});
+
+http.route({
   path: "/executor/report",
   method: "POST",
   handler: httpAction(async (ctx, request) => {
@@ -80,32 +112,36 @@ http.route({
     if (typeof body.claimEpoch !== "number") {
       return json({ error: "missing claimEpoch" }, 400);
     }
+    // The mutation's verdict travels back to the worker: a report
+    // the generation fence turned away comes back {ignored: true},
+    // so the executor's own log can tell a landed settlement from
+    // a fenced one instead of treating every HTTP 200 as success.
     if (body.infraError) {
-      await ctx.runMutation(internal.executor.reportInfra, {
+      const result = await ctx.runMutation(internal.executor.reportInfra, {
         runId: body.runId as never,
         practiceId: body.practiceId as never,
         claimEpoch: body.claimEpoch,
         message: body.infraError,
       });
-      return json({ ok: true });
+      return json({ ok: true, ...result });
     }
     if (!body.results) return json({ error: "missing results" }, 400);
     if (body.kind === "practice" && body.practiceId) {
-      await ctx.runMutation(internal.executor.reportPractice, {
+      const result = await ctx.runMutation(internal.executor.reportPractice, {
         practiceId: body.practiceId as never,
         claimEpoch: body.claimEpoch,
         results: body.results,
       });
-      return json({ ok: true });
+      return json({ ok: true, ...result });
     }
     if (body.runId) {
-      await ctx.runMutation(internal.executor.reportMatchRun, {
+      const result = await ctx.runMutation(internal.executor.reportMatchRun, {
         runId: body.runId as never,
         sandboxId: body.sandboxId,
         claimEpoch: body.claimEpoch,
         results: body.results,
       });
-      return json({ ok: true });
+      return json({ ok: true, ...result });
     }
     return json({ error: "missing target" }, 400);
   }),

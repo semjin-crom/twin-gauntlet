@@ -12,6 +12,22 @@ import type { MutationCtx } from "./_generated/server";
 
 const CLAIM_LEASE_MS = 240_000;
 
+// The claim lease is a liveness deadline, not an execution budget:
+// the executor renews it while it works (renewClaim below), and a
+// run becomes reclaimable only when renewals stop — the worker
+// died, or deliberately stopped renewing at its per-run hard cap.
+// claimedAt is the immutable generation epoch the report fence
+// checks; leaseExpiresAt is the moving deadline. Rows claimed
+// before leaseExpiresAt existed fall back to claimedAt + lease.
+function leaseExpired(
+  run: { claimedAt?: number; leaseExpiresAt?: number },
+  now: number,
+): boolean {
+  if (run.claimedAt === undefined) return false;
+  const expiry = run.leaseExpiresAt ?? run.claimedAt + CLAIM_LEASE_MS;
+  return now > expiry;
+}
+
 const gateResult = v.object({
   valueJson: v.union(v.string(), v.null()),
   errorName: v.union(v.string(), v.null()),
@@ -63,16 +79,18 @@ export const claim = internalMutation({
   handler: async (ctx) => {
     const now = Date.now();
 
-    // Reclaim runs whose executor vanished mid-flight.
+    // Reclaim runs whose executor vanished mid-flight: their
+    // lease expired because renewals stopped (see leaseExpired).
     const stale = await ctx.db
       .query("runs")
       .withIndex("by_status_created", (q) => q.eq("status", "claimed"))
       .take(20);
     for (const run of stale) {
-      if (run.claimedAt !== undefined && now - run.claimedAt > CLAIM_LEASE_MS) {
+      if (leaseExpired(run, now)) {
         await ctx.db.patch("runs", run._id, {
           status: "queued",
           claimedAt: undefined,
+          leaseExpiresAt: undefined,
         });
       }
     }
@@ -126,6 +144,7 @@ export const claim = internalMutation({
       await ctx.db.patch("runs", run._id, {
         status: "claimed",
         claimedAt: now,
+        leaseExpiresAt: now + CLAIM_LEASE_MS,
       });
       if (room.status === "preparing") {
         await ctx.db.patch("rooms", room._id, { status: "running" });
@@ -151,10 +170,11 @@ export const claim = internalMutation({
       .withIndex("by_status_created", (q) => q.eq("status", "claimed"))
       .take(20);
     for (const run of stalePractice) {
-      if (run.claimedAt !== undefined && now - run.claimedAt > CLAIM_LEASE_MS) {
+      if (leaseExpired(run, now)) {
         await ctx.db.patch("practiceRuns", run._id, {
           status: "queued",
           claimedAt: undefined,
+          leaseExpiresAt: undefined,
         });
       }
     }
@@ -178,6 +198,7 @@ export const claim = internalMutation({
       await ctx.db.patch("practiceRuns", practice._id, {
         status: "claimed",
         claimedAt: now,
+        leaseExpiresAt: now + CLAIM_LEASE_MS,
       });
       return {
         kind: "practice" as const,
@@ -190,6 +211,48 @@ export const claim = internalMutation({
     }
 
     return null;
+  },
+});
+
+/**
+ * Lease renewal: the executor posts this while a claimed run is
+ * still executing. The lease extends only while the run is claimed
+ * under the caller's epoch — a re-claimed run has a new claimedAt,
+ * so a stale worker's renewal is refused and it learns (via
+ * {renewed: false}) that the run is no longer its own. This is
+ * what makes the claim -> settlement window a contract rather
+ * than an arithmetic hope: settlement is accepted whenever a
+ * live, renewing worker lands it, and only a worker that stopped
+ * renewing (dead, or past its own hard cap) ever loses a run to
+ * the reclaim above.
+ */
+export const renewClaim = internalMutation({
+  args: {
+    runId: v.optional(v.id("runs")),
+    practiceId: v.optional(v.id("practiceRuns")),
+    claimEpoch: v.number(),
+  },
+  handler: async (ctx, args) => {
+    const now = Date.now();
+    if (args.runId) {
+      const run = await ctx.db.get("runs", args.runId);
+      if (!run || run.status !== "claimed") return { renewed: false };
+      if (run.claimedAt !== args.claimEpoch) return { renewed: false };
+      await ctx.db.patch("runs", run._id, {
+        leaseExpiresAt: now + CLAIM_LEASE_MS,
+      });
+      return { renewed: true };
+    }
+    if (args.practiceId) {
+      const run = await ctx.db.get("practiceRuns", args.practiceId);
+      if (!run || run.status !== "claimed") return { renewed: false };
+      if (run.claimedAt !== args.claimEpoch) return { renewed: false };
+      await ctx.db.patch("practiceRuns", run._id, {
+        leaseExpiresAt: now + CLAIM_LEASE_MS,
+      });
+      return { renewed: true };
+    }
+    return { renewed: false };
   },
 });
 

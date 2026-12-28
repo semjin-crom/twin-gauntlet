@@ -92,13 +92,23 @@ def patch_proxy(api_client) -> None:
 
     The generated Daytona clients ignore proxy env vars; direct egress from
     this VM fails the TLS handshake, so swap in a ProxyManager built from
-    HTTPS_PROXY. The proxy value itself is never printed or recorded."""
+    HTTPS_PROXY. The proxy value itself is never printed or recorded.
+    The pool carries an explicit timeout (connect 10 s, read 120 s):
+    the generated clients default to no read timeout at all, so a
+    platform/proxy hang could park a call forever — every Daytona
+    call the executor makes is now finitely bounded (the executor's
+    per-run time contract counts on this; the read bound sits far
+    above the 20 s code-run cap, so it can only fire on a genuine
+    transport hang, never on a slow gate)."""
     import urllib3
 
     proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
     if proxy:
         api_client.rest_client.pool_manager = urllib3.ProxyManager(
-            proxy, cert_reqs="CERT_REQUIRED", maxsize=250
+            proxy,
+            cert_reqs="CERT_REQUIRED",
+            maxsize=250,
+            timeout=urllib3.Timeout(connect=10, read=120),
         )
 
 

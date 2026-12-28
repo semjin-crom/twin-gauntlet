@@ -12,9 +12,12 @@ Two Python codes run the same seven gates in separate Daytona sandboxes. More ga
 ## What it does
 
 Twin Gauntlet is a code-duel arena. Two Python functions take on
-the same problem; each runs the same seven gates in its own
-fresh Daytona sandbox (1 vCPU / 1 GiB, network blocked, deleted
-after the run). The code that opens more gates wins — speed is
+the same problem; each runs the same seven gates starting in
+its own fresh Daytona sandbox (1 vCPU / 1 GiB, network blocked).
+If a sandbox vanishes mid-run, its lane finishes in a
+replacement sandbox; sandboxes are deleted as a match resolves
+(a replaced sandbox's deletion is attempted when it is
+replaced). The code that opens more gates wins — speed is
 shown for reference only and never decides; equal gates are a draw.
 
 - **Preset match:** one click from the lobby runs two sealed sample
@@ -54,6 +57,12 @@ inside Convex and never enter a sandbox or the executor.
   worker that bridges Convex and the Daytona API; if a sandbox
   vanishes and its gate is retried, the lane finishes in a
   replacement sandbox and the record names the replacement.
+  The worker's claim lease renews while it works — every 30 s,
+  under the claim's epoch — so a slow run is never reclaimed
+  out from under a live worker; a run is hard-capped at 600 s
+  and settled as an arena fault past that, and a worker that
+  dies outright leaves runs the server reclaims within one
+  lease of the last renewal.
   Sandbox creation fails closed — if the network block were
   ever refused, the worker refuses to run the code. The
   Daytona key never reaches the browser or the Convex backend.
@@ -64,7 +73,7 @@ inside Convex and never enter a sandbox or the executor.
   Bad Gateway when a sandbox is deleted mid-request — all
   probed live), that gate is
   retried once in a fresh sandbox — one absorbed disappearance
-  per run, all the worker's claim lease affords. If the retry
+  per run, a cost bound the worker sets for itself. If the retry
   runs, the loss is treated as the platform's transient and
   the match continues. If the fresh sandbox dies the same way
   on the same gate, or a second sandbox disappears later in
@@ -74,8 +83,10 @@ inside Convex and never enter a sandbox or the executor.
   adopted rule, not an observation of cause — the retry
   observes whether the loss recurs, nothing more. Known
   limits: a code that could reliably make two sandboxes
-  vanish could force voided matches (a void is never a win,
-  and voids are on the record); the retry runs in a fresh
+  vanish could force voided matches (a void is never a win;
+  the void stands on the room's record while the room stands —
+  a rematch clears the old runs, and voided matches never join
+  the public record list); the retry runs in a fresh
   sandbox, so code whose behaviour depends on files
   accumulated inside its first sandbox is not re-run
   equivalently; and a code-caused abnormal end in any other
@@ -158,3 +169,29 @@ inside Convex and never enter a sandbox or the executor.
   stated under "How the partners are used". The record's
   sandbox wording now also matches what a retried lane
   actually does.
+- **2026-12-29 — Diff-confirmation follow-up.** The closure
+  audit of the entry above accepted the retry cap as a bound
+  on call counts but not as the wall-clock guarantee the
+  entry claimed: creation had no deadline, the report's own
+  retries sat outside the arithmetic, and a composite
+  pathology (repeated full-timeout hangs) could still push
+  claim-to-settlement past the 240-second lease. The lease is
+  now a liveness deadline instead of an execution budget:
+  the worker renews its claim every 30 s under the epoch it
+  was handed, the server reclaims a run only when renewals
+  stop, and every phase is individually time-bounded (Convex
+  calls 30 s, Daytona calls finitely capped, the report
+  retried at most 3 times), with a 600-second per-run hard
+  cap past which the worker settles the run as an arena fault
+  rather than hold the claim. The report route now also
+  returns the fence's verdict, so the worker's log can tell a
+  landed settlement from a fenced one. The same audit's
+  wording qualifications are applied throughout this file
+  and the README (the scope of "voids are on the record",
+  deletion as an attempt, the unattributable-fault phrasing),
+  and the error classification was tightened to the measured
+  shapes: a disappearance is tested before a timeout, the
+  platform timeout is recognised by its status and daemon
+  error code rather than loose substrings, and the 502 shape
+  requires its measured exception type or status alongside
+  the Bad Gateway text.

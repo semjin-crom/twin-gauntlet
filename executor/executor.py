@@ -27,6 +27,7 @@ import json
 import math
 import os
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -140,8 +141,8 @@ def claim() -> dict | None:
     return data.get("job")
 
 
-def report(payload: dict) -> None:
-    http_post("/executor/report", payload)
+def report(payload: dict) -> dict:
+    return http_post("/executor/report", payload)
 
 
 # Error names the executor/runner generate themselves. A submitted
@@ -199,8 +200,29 @@ def sanitize_error_name(name) -> str | None:
 
 
 def is_timeout_error(e: Exception) -> bool:
+    """True only for the platform's own execution-timeout shape.
+
+    Measured live (2026-12-29 probe): when a code_run exceeds its
+    timeout, the toolbox client raises ApiException with
+    status == 408 and a body carrying "code":
+    "PROCESS_EXECUTION_TIMEOUT" (the string form opens with
+    "(408)"). The matcher keys on exactly those measured marks —
+    the status attribute, the "(408)" prefix, or the daemon's
+    error code — and NOT on the loose substrings the first
+    version used ("408" anywhere, "timeout" anywhere): a
+    vanished-sandbox message that happened to contain those
+    bytes could be misread as a gate timeout and scored against
+    the code (diff-confirm audit, Minor), and a client-side
+    transport hang (urllib3's ReadTimeoutError — no status, no
+    "(408)") is an arena-side transport failure, not the
+    platform reporting that the gate ran long. Classification
+    order also matters: run_one_gate tests the sandbox-gone
+    shapes BEFORE this matcher, so a disappearance wins any
+    overlap."""
+    if str(getattr(e, "status", "")) == "408":
+        return True
     text = f"{type(e).__name__}: {e}"
-    return "408" in text or "timeout" in text.lower()
+    return "(408)" in text or "process_execution_timeout" in text.lower()
 
 
 class SandboxGoneError(Exception):
@@ -221,67 +243,120 @@ class SandboxGoneError(Exception):
     not an observation of cause — the retry observes recurrence,
     nothing more. Known limit, stated rather than hidden: a code
     that could reliably make two sandboxes vanish could force
-    voided matches; a void is never a win, and voids are on the
-    record. (final audit C-2 (b); retry rule per the diff audit's
-    conditions, unattributable-loss rule per the final-
-    confirmation audit's late-arriving review.)"""
+    voided matches; a void is never a win, and the void stands
+    on the room's record while the room stands — a rematch
+    clears the old runs, and voided matches never join the
+    public record list. (final audit C-2 (b); retry rule per
+    the diff audit's conditions, unattributable-loss rule per
+    the final-confirmation audit's late-arriving review.)"""
 
 
-# Claim-lease budget (convex/executor.ts: CLAIM_LEASE_MS = 240 s).
-# A run's worst case must stay inside the lease: past it, the run
-# is re-claimed under a new epoch, the in-flight report is fenced
-# off as stale, and the sweep eventually voids the match — the
-# lease regression the final-confirmation audit found in the first
-# retry design, where every gate could retry and the worst case
-# ran past the lease. The arithmetic with one absorbed
-# disappearance per run:
-#   code_runs per run <= 7 gates + 1 retry = 8, at the 20 s cap
-#     -> at most 160 s of execution;
-#   sandbox creations <= 2 (initial + one replacement), measured
-#     ~1.5 s each — even at ten times that, the total stays
-#     ~190 s, inside the 240 s lease with the report's own
-#     retries still to spare in practice.
-# So one absorbed disappearance per run is all the lease affords.
-# A second disappearance anywhere in the run is reported as an
-# arena fault (see SandboxGoneError), never guessed at.
+# The claim-lease time contract (convex/executor.ts:
+# CLAIM_LEASE_MS = 240 s). The first retry design let a run's
+# worst case run past the lease: the run was re-claimed under a
+# new epoch, the in-flight report was fenced off as stale, and
+# the sweep eventually voided the match (the final-confirmation
+# audit's lease regression). Capping retries fixed the call
+# COUNT, but a count is not a wall clock — sandbox creation had
+# no deadline, the report's own retries (3 attempts x the 30 s
+# HTTP timeout) sat outside the arithmetic, and a composite
+# pathology (repeated full-timeout hangs) could still push
+# claim -> settlement past 240 s (diff-confirm audit, item 1).
+# The contract is therefore enforced by lease RENEWAL, not by
+# squeezing every phase into 240 s:
+#   - While a run executes, a LeaseKeeper thread renews the
+#     claim every RENEW_INTERVAL_SEC under the epoch it was
+#     handed; the server extends leaseExpiresAt and reclaims a
+#     run only when renewals stop. A live worker's epoch stays
+#     valid however slow the phases are, so its settlement —
+#     results or infra — is accepted whenever it lands, and a
+#     healthy run is never re-claimed out from under it.
+#   - A worker that dies outright stops renewing; the server
+#     reclaims the run within one lease of the last renewal and
+#     a fresh attempt re-executes it. The hourly sweep's
+#     30-minute backstop sits above all of this (the hard cap
+#     below keeps any single attempt far under it).
+#   - Every phase is individually time-bounded, so no phase can
+#     hang forever: Convex calls carry httpx's 30 s timeout,
+#     Daytona calls carry the pool timeouts set in
+#     spike.patch_proxy (connect 10 s, read 120 s), the report
+#     retries at most 3 times, and execute_job hard-caps a run
+#     at RUN_HARD_CAP_SEC — past it the worker stops renewing
+#     and settles the run as an arena fault instead of holding
+#     the claim.
+# The retry cap below is a cost bound, not a lease bound: one
+# absorbed disappearance keeps a run's honest worst case at
+# 8 code_runs (160 s at the 20 s cap) + 2 creations, and keeps
+# disappearance handling from masking a persistent platform
+# fault behind endless retries. A second disappearance anywhere
+# in the run is reported as an arena fault (see
+# SandboxGoneError), never guessed at.
 MAX_GONE_RETRIES_PER_RUN = 1
+
+# Lease renewal cadence and the per-run hard cap (see the time
+# contract above). 30 s against a 240 s lease tolerates several
+# consecutive failed renewals before the lease could lapse;
+# 600 s is ~4x the honest worst case (~165 s of execution plus
+# the report's retries), far under the sweep's 30-minute
+# backstop.
+RENEW_INTERVAL_SEC = 30
+RUN_HARD_CAP_SEC = 600
 
 
 def is_sandbox_gone_error(e: Exception) -> bool:
     """True when a code_run failure says the sandbox itself is gone.
 
-    Measured shapes (2026-12-28, live probes over the executor's
-    own proxy-patched path): a deleted sandbox makes code_run
-    raise NotFoundException whose text carries Daytona error code
-    SANDBOX_NOT_FOUND; a stopped one raises BadRequestException
-    carrying SANDBOX_NOT_RUNNING; and a sandbox deleted from
-    outside WHILE a code_run is in flight makes the toolbox
-    proxy answer ServiceException (502) Bad Gateway — no error
-    code, the backend simply being gone mid-request (measured
-    in the final-confirmation follow-up's live deletion tests:
-    the same physical event produced the 404 shape when the
-    deletion landed between gates and the 502 shape when it
-    landed mid-request). The matcher keys on those measured
-    shapes — the two error-code strings, plus the 502 Bad
-    Gateway text, which in this call site (code_run only) means
-    the sandbox's backend was unreachable; a transient proxy
-    failure of any other origin is indistinguishable from it
-    here, and the retry is the right response to both. The
-    matcher does NOT key on the exception type name alone, so a
-    generic 404 from anywhere else in the stack can never be
-    mistaken for a vanished sandbox (the diff audit's review
-    noted the type-name branch was broader than the measured
-    shapes). This matcher only decides that the gate earns the
-    run's one fresh-sandbox retry (see SandboxGoneError); it
-    never decides blame. Everything that does not match — auth,
-    rate limits, other 5xx, transport failures — stays an infra
-    error: the arena, not the code, failed."""
+    Measured shapes (live probes over the executor's own
+    proxy-patched path, 2026-12-28 and re-probed 2026-12-29 with
+    exception type / status / body recorded):
+      - deleted sandbox, deletion landed between gates:
+        NotFoundException, status 404, body code SANDBOX_NOT_FOUND
+        (one serving path) or code NOT_FOUND with the message
+        "sandbox ... not found (it has been deleted)" (the
+        toolbox path) — both are the platform saying the sandbox
+        does not exist;
+      - stopped sandbox: BadRequestException, status 400, body
+        code SANDBOX_NOT_RUNNING;
+      - deleted from outside WHILE a code_run is in flight:
+        ServiceException, status 502, "Bad Gateway" — no error
+        code, the backend simply being gone mid-request (the
+        same physical event produced the 404 shape when the
+        deletion landed between gates and the 502 shape when it
+        landed mid-request).
+    The matcher keys on those measured shapes and nothing wider:
+    the two SANDBOX_* error-code strings; a NotFoundException
+    whose text ties the not-found to a sandbox; and the Bad
+    Gateway text ONLY together with the measured exception type
+    (ServiceException) or status (502) — bare "bad gateway" text
+    in any other exception no longer matches (the diff-confirm
+    audit noted the text-only branch was broader than the
+    measured shapes). The matcher never keys on a type name
+    alone for the 404 family either, so a generic 404 from
+    elsewhere in the stack cannot be mistaken for a vanished
+    sandbox. In this call site (code_run only) a matching 502
+    means the sandbox's backend was unreachable; a transient
+    proxy failure of any other origin is indistinguishable from
+    it here, and the retry is the right response to both. This
+    matcher only decides that the gate earns the run's one
+    fresh-sandbox retry (see SandboxGoneError); it never decides
+    blame. Everything that does not match — auth, rate limits,
+    other 5xx, transport failures — stays an infra error: the
+    arena, not the code, failed."""
     lowered = f"{type(e).__name__}: {e}".lower()
-    return (
-        "sandbox_not_found" in lowered
-        or "sandbox_not_running" in lowered
-        or "bad gateway" in lowered
-    )
+    if "sandbox_not_found" in lowered or "sandbox_not_running" in lowered:
+        return True
+    if (
+        type(e).__name__ == "NotFoundException"
+        and "sandbox" in lowered
+        and ("not_found" in lowered or "not found" in lowered)
+    ):
+        return True
+    if "bad gateway" in lowered and (
+        type(e).__name__ == "ServiceException"
+        or str(getattr(e, "status", "")) == "502"
+    ):
+        return True
+    return False
 
 
 def open_sandbox(client):
@@ -364,10 +439,17 @@ def run_one_gate(sandbox, code: str, function_name: str, arg) -> dict:
     try:
         resp = sandbox.process.code_run(src, timeout=CODE_RUN_TIMEOUT_SEC)
     except Exception as e:  # noqa: BLE001
-        if is_timeout_error(e):
-            return {"valueJson": None, "errorName": "Timeout", "functionMs": 0.0}
+        # Gone is tested BEFORE timeout: a disappearance whose
+        # text happens to carry timeout-looking bytes must be
+        # treated as a disappearance (never scored), not as a
+        # gate timeout scored against the code (diff-confirm
+        # audit, Minor). With the tightened matchers the overlap
+        # is already minimal; the order makes the priority
+        # structural rather than incidental.
         if is_sandbox_gone_error(e):
             raise SandboxGoneError(str(e)[:200]) from e
+        if is_timeout_error(e):
+            return {"valueJson": None, "errorName": "Timeout", "functionMs": 0.0}
         raise
     lines = [ln for ln in (resp.result or "").splitlines() if ln.strip()]
     marked = [ln for ln in lines if ln.strip().startswith(RESULT_MARKER)]
@@ -430,18 +512,77 @@ def report_results(payload: dict) -> bool:
     """Report gate results, retrying transient failures. Returns False
     if the report never landed: the caller then leaves the run claimed
     (the server-side lease recycles it for a fresh attempt) instead of
-    voiding the match over a reporting glitch (audit C-2)."""
+    voiding the match over a reporting glitch (audit C-2). A report
+    the server answered but fenced off as stale ({ignored: true})
+    also counts as not landed — the HTTP route surfaces the
+    mutation's verdict precisely so this worker's "done" is never
+    mistaken for settlement (the final audit's standing Minor);
+    retrying cannot change a fence's answer, so it returns at once."""
     for attempt in range(3):
         try:
-            report(payload)
-            return True
+            data = report(payload)
         except Exception as e:  # noqa: BLE001
             print(
                 f"[executor] results report failed (attempt {attempt + 1}/3): {e}",
                 flush=True,
             )
             time.sleep(2)
+            continue
+        if isinstance(data, dict) and data.get("ignored"):
+            print(
+                "[executor] results report fenced off as stale "
+                "(ignored); the run belongs to a newer claim",
+                flush=True,
+            )
+            return False
+        return True
     return False
+
+
+# Monotonic clock, aliased so the time-contract tests can drive a
+# fake clock through a run without waiting real seconds.
+_monotonic = time.monotonic
+
+
+class LeaseKeeper(threading.Thread):
+    """Renews the claim lease while a run executes (see the time
+    contract above MAX_GONE_RETRIES_PER_RUN). Renewals carry the
+    claim epoch; the server extends the lease only while the run
+    is still claimed under that epoch. If the server refuses —
+    the lease lapsed and the run was re-claimed — `lost` is set
+    and execute_job abandons the run quietly: its reports would
+    be fenced anyway, and the new claimant owns the run now. A
+    transient renewal failure is NOT a loss: the 240 s lease
+    absorbs several missed renewals, so the keeper simply tries
+    again next interval. The keeper stops renewing once the run
+    passes RUN_HARD_CAP_SEC; execute_job settles the run as an
+    arena fault at that point, well inside the final renewal's
+    lease."""
+
+    def __init__(self, target: dict):
+        super().__init__(daemon=True)
+        self._target = target
+        self._stopped = threading.Event()
+        self.lost = threading.Event()
+        self._started_at = _monotonic()
+
+    def elapsed(self) -> float:
+        return _monotonic() - self._started_at
+
+    def stop(self) -> None:
+        self._stopped.set()
+
+    def run(self) -> None:
+        while not self._stopped.wait(RENEW_INTERVAL_SEC):
+            if self.elapsed() > RUN_HARD_CAP_SEC:
+                return
+            try:
+                data = http_post("/executor/renew", dict(self._target))
+            except Exception:  # noqa: BLE001 — transient; retry next interval
+                continue
+            if not (isinstance(data, dict) and data.get("renewed")):
+                self.lost.set()
+                return
 
 
 def execute_job(client, job: dict) -> None:
@@ -457,12 +598,32 @@ def execute_job(client, job: dict) -> None:
     # report is ignored instead of crossing results.
     if job.get("claimEpoch") is not None:
         target["claimEpoch"] = job["claimEpoch"]
+    # Time contract: while this job runs, a keeper renews the claim
+    # lease under our epoch, so a slow-but-healthy run is never
+    # re-claimed and its settlement is accepted whenever it lands.
+    keeper = None
+    if job.get("claimEpoch") is not None:
+        keeper = LeaseKeeper(target)
+        keeper.start()
     sandbox = None
     try:
         sandbox = open_sandbox(client)
         results = []
         gone_retries = 0
         for arg in job["inputs"]:
+            if keeper is not None:
+                if keeper.lost.is_set():
+                    print(
+                        f"[executor] {kind}: claim lease lost mid-run; "
+                        "abandoning the run to its new claimant",
+                        flush=True,
+                    )
+                    return
+                if keeper.elapsed() > RUN_HARD_CAP_SEC:
+                    raise RuntimeError(
+                        "run exceeded the arena's per-run execution "
+                        "budget; settling as an arena fault"
+                    )
             try:
                 results.append(
                     run_one_gate(sandbox, job["code"], job["functionName"], arg)
@@ -518,6 +679,13 @@ def execute_job(client, job: dict) -> None:
                     "first loss as a platform transient",
                     flush=True,
                 )
+        if keeper is not None and keeper.lost.is_set():
+            print(
+                f"[executor] {kind}: claim lease lost before the "
+                "report; abandoning the run to its new claimant",
+                flush=True,
+            )
+            return
         if report_results({**target, "sandboxId": sandbox.id, "results": results}):
             print(f"[executor] {kind} done: {len(results)} gates", flush=True)
         else:
@@ -534,6 +702,8 @@ def execute_job(client, job: dict) -> None:
             print(f"[executor] infra report failed: {report_error}", flush=True)
         print(f"[executor] {kind} infra error: {message}", flush=True)
     finally:
+        if keeper is not None:
+            keeper.stop()
         if sandbox is not None:
             try:
                 sandbox.delete()

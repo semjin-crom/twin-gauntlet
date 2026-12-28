@@ -24,7 +24,8 @@ more gates wins. Speed never decides; equal gates are a draw.
 **Code publication, stated before you seal:** when a match finishes,
 both codes become part of the public record — anyone with the room
 link can read them. If the arena voids a match (an execution fault
-on the arena's side), the codes are not revealed. Before the finish,
+the arena could not attribute to either code), the codes are not
+revealed. Before the finish,
 a sealed code is visible to no one, not even the other player.
 
 Problems: `merge_intervals`, `sum_digits`, `is_balanced` — seven
@@ -63,8 +64,8 @@ the browser and the Convex backend never see it.
   Bad Gateway when a sandbox is deleted mid-request, all
   probed live — that gate is
   retried once in a fresh sandbox (one absorbed disappearance
-  per run; the claim lease affords no more — the executor's
-  source carries the arithmetic). If the retry runs, the first
+  per run — a cost bound, not a lease bound; the executor's
+  source carries the rationale). If the retry runs, the first
   loss is treated as the platform's transient and the match
   continues on the fresh sandbox. If the fresh sandbox dies
   the same way on the same gate, or a second sandbox
@@ -76,7 +77,9 @@ the browser and the Convex backend never see it.
   observes whether the loss recurs, nothing more. Its limits
   are stated, not hidden: a code that could reliably make two
   sandboxes vanish could force voided matches (a void is
-  never a win, and voids are on the record); the retry runs
+  never a win; the void stands on the room's record while the
+  room stands — a rematch clears the old runs, and voided
+  matches never join the public record list); the retry runs
   in a fresh sandbox, so a code whose behaviour depends on
   files accumulated inside its lane's first sandbox is not
   re-run equivalently, and the retry's outcome can differ
@@ -99,6 +102,17 @@ the browser and the Convex backend never see it.
   deletion is attempted at replacement time, before the
   report. So the identical-conditions claim is checkable, not
   just stated.
+- The claim lease is a liveness deadline, not an execution
+  budget: while a run executes, the worker renews its claim
+  every 30 s under the epoch it was handed, and the server
+  reclaims a run only when renewals stop — so a slow run's
+  settlement is accepted whenever it lands, and a dead worker's
+  runs are recycled within one lease (240 s) of its last
+  renewal. Every phase is time-bounded (Convex calls carry a
+  30 s timeout, Daytona calls are finitely capped, the report
+  is retried at most 3 times), and a run is hard-capped at
+  600 s: past that the worker stops renewing and settles the
+  run as an arena fault instead of holding the claim.
 - The executor heartbeats every 30 s; the lobby shows live status
   and, when no executor is up, offers the latest carved record as a
   clearly labeled replay instead of pretending to run live.
@@ -108,7 +122,7 @@ across everyone (UTC day); at most 8 matches running at once on
 every entry path (duels, solo runs, retries, presets); rooms expire
 after 24 hours; preset matches are deduplicated (a click within two
 minutes joins the preset match already running) and capped at 100
-per day; sandbox network blocked; sandboxes always deleted.
+per day; sandbox network blocked; sandbox deletion always attempted.
 
 ## Layout
 
