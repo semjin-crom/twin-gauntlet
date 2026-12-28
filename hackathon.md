@@ -15,9 +15,9 @@ Twin Gauntlet is a code-duel arena. Two Python functions take on
 the same problem; each runs the same seven gates starting in
 its own fresh Daytona sandbox (1 vCPU / 1 GiB, network blocked).
 If a sandbox vanishes mid-run, its lane finishes in a
-replacement sandbox; sandboxes are deleted as a match resolves
-(a replaced sandbox's deletion is attempted when it is
-replaced). The code that opens more gates wins — speed is
+replacement sandbox; sandbox deletion is attempted as a match
+resolves (the finishing sandbox after its report; a replaced
+sandbox when it is replaced). The code that opens more gates wins — speed is
 shown for reference only and never decides; equal gates are a draw.
 
 - **Preset match:** one click from the lobby runs two sealed sample
@@ -60,9 +60,10 @@ inside Convex and never enter a sandbox or the executor.
   The worker's claim lease renews while it works — every 30 s,
   under the claim's epoch — so a slow run is never reclaimed
   out from under a live worker; a run is hard-capped at 600 s
-  and settled as an arena fault past that, and a worker that
-  dies outright leaves runs the server reclaims within one
-  lease of the last renewal.
+  — checked at each gate boundary, past which the worker
+  settles it as an arena fault instead of starting another
+  gate — and a worker that dies outright leaves runs that
+  become reclaimable within one lease of the last renewal.
   Sandbox creation fails closed — if the network block were
   ever refused, the worker refuses to run the code. The
   Daytona key never reaches the browser or the Convex backend.
@@ -191,7 +192,8 @@ inside Convex and never enter a sandbox or the executor.
   deletion as an attempt, the unattributable-fault phrasing),
   and the error classification was tightened to the measured
   shapes: a disappearance is tested before a timeout, the
-  platform timeout is recognised by its status and daemon
-  error code rather than loose substrings, and the 502 shape
+  platform timeout is recognised by its status attribute, its
+  daemon error code, or its measured "(408)" string prefix
+  rather than loose substrings, and the 502 shape
   requires its measured exception type or status alongside
   the Bad Gateway text.

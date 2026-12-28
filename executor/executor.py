@@ -324,9 +324,12 @@ def is_sandbox_gone_error(e: Exception) -> bool:
         deletion landed between gates and the 502 shape when it
         landed mid-request).
     The matcher keys on those measured shapes and nothing wider:
-    the two SANDBOX_* error-code strings; a NotFoundException
-    whose text ties the not-found to a sandbox; and the Bad
-    Gateway text ONLY together with the measured exception type
+    the two SANDBOX_* error-code strings, on a platform-shaped
+    exception (one carrying an HTTP status, as every Daytona API
+    exception does — a bare code string quoted by some other
+    error does not match); a NotFoundException whose text ties
+    the not-found to a sandbox; and the Bad Gateway text ONLY
+    together with the measured exception type
     (ServiceException) or status (502) — bare "bad gateway" text
     in any other exception no longer matches (the diff-confirm
     audit noted the text-only branch was broader than the
@@ -343,7 +346,12 @@ def is_sandbox_gone_error(e: Exception) -> bool:
     other 5xx, transport failures — stays an infra error: the
     arena, not the code, failed."""
     lowered = f"{type(e).__name__}: {e}".lower()
-    if "sandbox_not_found" in lowered or "sandbox_not_running" in lowered:
+    platform_shaped = getattr(e, "status", None) is not None or type(
+        e
+    ).__module__.startswith("daytona")
+    if platform_shaped and (
+        "sandbox_not_found" in lowered or "sandbox_not_running" in lowered
+    ):
         return True
     if (
         type(e).__name__ == "NotFoundException"
@@ -556,8 +564,8 @@ class LeaseKeeper(threading.Thread):
     absorbs several missed renewals, so the keeper simply tries
     again next interval. The keeper stops renewing once the run
     passes RUN_HARD_CAP_SEC; execute_job settles the run as an
-    arena fault at that point, well inside the final renewal's
-    lease."""
+    arena fault at the next gate boundary, well inside the
+    final renewal's lease."""
 
     def __init__(self, target: dict):
         super().__init__(daemon=True)

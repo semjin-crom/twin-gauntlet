@@ -105,14 +105,16 @@ the browser and the Convex backend never see it.
 - The claim lease is a liveness deadline, not an execution
   budget: while a run executes, the worker renews its claim
   every 30 s under the epoch it was handed, and the server
-  reclaims a run only when renewals stop — so a slow run's
-  settlement is accepted whenever it lands, and a dead worker's
-  runs are recycled within one lease (240 s) of its last
-  renewal. Every phase is time-bounded (Convex calls carry a
-  30 s timeout, Daytona calls are finitely capped, the report
-  is retried at most 3 times), and a run is hard-capped at
-  600 s: past that the worker stops renewing and settles the
-  run as an arena fault instead of holding the claim.
+  reclaims a run only when renewals stop — so while a worker
+  keeps renewing, a slow run's settlement is accepted whenever
+  it lands; a dead worker's runs become reclaimable within one
+  lease (240 s) of its last renewal and are recycled by the
+  next claim. Every phase is time-bounded (Convex calls carry
+  a 30 s timeout, Daytona calls are finitely capped, the
+  report is retried at most 3 times), and a run is hard-capped
+  at 600 s — the worker checks the budget at each gate
+  boundary and, past it, stops renewing and settles the run as
+  an arena fault instead of starting another gate.
 - The executor heartbeats every 30 s; the lobby shows live status
   and, when no executor is up, offers the latest carved record as a
   clearly labeled replay instead of pretending to run live.
