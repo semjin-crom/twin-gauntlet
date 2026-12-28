@@ -1,11 +1,16 @@
-// Problem definitions — SERVER SIDE ONLY.
+// Problem definitions — the trusted side of the wall.
 //
-// Gate inputs and expected values live here and are never sent to the
-// browser or into a sandbox. The executor receives gate *inputs* (the
-// function arguments) and returns raw values; the trusted side compares
-// them against `expected` in convex/executor.ts. Submitted code runs in
-// a network-blocked sandbox and can only ever see the argument of the
-// call it is currently answering.
+// What crosses the wall, precisely (the wording matters; see the
+// pre-submission audit, Major-3): gate *inputs* are the function's
+// arguments, so they are handed to the executor and into the sandbox —
+// submitted code cannot run without them. Gate *expected values* never
+// leave this side: the browser never receives them, the executor never
+// sees them, and they never enter a sandbox. The executor returns raw
+// values; the trusted side compares them against `expected` in
+// convex/executor.ts. The browser is shown gate names only until the
+// record is carved. (This file ships in the public repo, so the gate
+// set is public as source; the arena's claim is about what the live
+// system discloses and when, not about the source being secret.)
 //
 // Expected values were produced by running the reference implementations
 // below (the baseline codes) and verified on 2026-12-28.

@@ -688,11 +688,15 @@ export default function Room({
               <h2>Your code</h2>
               <p className="fine">
                 Python only. Define {problem.functionName} exactly as named.
-                Once sealed, your code cannot be changed. Sample:{" "}
+                Once sealed, your code cannot be changed. When the match
+                finishes, both codes become part of the public record —
+                anyone with this room&rsquo;s link can read them. If the
+                arena voids the match, the codes stay hidden. Sample:{" "}
                 {problem.signature}({formatPy(problem.sampleInput)})
                 returns {formatPy(problem.sampleOutput)}. The seven
-                gates are: {problem.gateNames.join(", ")}. Their inputs stay
-                hidden until the record is carved.
+                gates are: {problem.gateNames.join(", ")}. Their inputs are
+                not shown during the match; they join the record when it
+                is carved.
               </p>
               <textarea
                 className="editor"
@@ -1045,8 +1049,11 @@ export default function Room({
               sandbox each (ids above), same size, network blocked, deleted
               after the run. Execution time is shown for reference: the
               per-gate times are the functions&rsquo; own, and
-              &ldquo;Execution&rdquo; is each lane&rsquo;s whole sandbox run
-              (create → run → delete). The gate-by-gate presentation on this
+              &ldquo;Execution&rdquo; is each lane&rsquo;s run as the arena
+              clocked it — from the moment the executor claimed the lane
+              to the moment it reported back. Sandbox creation overlaps
+              the claim, and deletion happens after the report; neither
+              is inside the number. The gate-by-gate presentation on this
               page is slower than the run by design. The match is decided by
               gates passed only; equal gates are a draw.
             </p>

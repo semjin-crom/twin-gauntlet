@@ -46,7 +46,12 @@ export const getPractice = query({
       results: run.resultJson
         ? (JSON.parse(run.resultJson) as unknown[])
         : null,
-      infraError: run.infraError ?? null,
+      // The stored infraError is an internal executor message (raw
+      // exception text); the public answer is a fixed sentence.
+      infraError:
+        run.status === "infra_error"
+          ? "The practice run could not be completed."
+          : null,
     };
   },
 });

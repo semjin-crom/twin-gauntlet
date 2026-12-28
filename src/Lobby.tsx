@@ -92,8 +92,10 @@ export default function Lobby({ sessionId, goRoom }: LobbyProps) {
     <div>
       <p className="lede">
         Two Python functions enter the same trial. Both run the same seven
-        hidden gates in separate Daytona sandboxes — the code that opens
+        gates in separate Daytona sandboxes — the code that opens
         more gates wins, and the judges&rsquo; record shows exactly how.
+        Gate inputs stay out of sight until the record is carved, and the
+        expected answers never leave the judges&rsquo; side of the wall.
         Speed never decides; equal gates are a draw.
       </p>
 

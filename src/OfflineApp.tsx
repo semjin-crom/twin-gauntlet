@@ -5,7 +5,7 @@ export default function OfflineApp() {
         <div className="wordmark">Twin Gauntlet</div>
       </header>
       <p className="lede">
-        Same trial, two codes. Two Python functions run the same seven hidden
+        Same trial, two codes. Two Python functions run the same seven
         gates in separate Daytona sandboxes — passed gates decide the match,
         and the judges&rsquo; record shows exactly how.
       </p>

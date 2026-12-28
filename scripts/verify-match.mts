@@ -2,7 +2,8 @@
 // Drives real matches over the public Convex HTTP API:
 //   1. baseline match (correct code vs the reference baseline) -> draw 7-7
 //   2. duel match (correct vs sort-only code) -> left wins 7-2
-//   3. rematch of the duel with codes swapped -> right wins 2-7
+//   3. rematch of the duel (lanes swap; both seal the same code)
+//      -> right wins 2-7
 //   4. practice runs (broken code -> LoadError, correct code -> pass)
 //   5. recent records list contains the finished matches
 //   6. preset match (no session, one call) -> 7-2, key gate = Normal,
@@ -147,21 +148,36 @@ assert(
 );
 assert(fin2.winner === "left", "duel winner is left");
 
-// --- 3. rematch with codes swapped ------------------------------------------
+// --- 3. rematch: lanes swap, same codes, verdict flips -----------------------
+// Duel rematches swap the lanes (the guest defends the left gate this
+// time). Both players seal the SAME code as in match 2; the swap alone
+// must flip the carved result from 7-2 left to 2-7 right.
 const r3 = (await call("mutation", "rooms:rematch", {
   code: r2.code,
   sessionId: guest,
 })) as { code: string };
 assert(r3.code !== r2.code, `rematch room created (${r3.code})`);
+const hostView = (await call("query", "rooms:getRoom", {
+  code: r3.code,
+  sessionId: host,
+})) as { yourSide: string | null } | null;
+const guestView = (await call("query", "rooms:getRoom", {
+  code: r3.code,
+  sessionId: guest,
+})) as { yourSide: string | null } | null;
+assert(
+  hostView?.yourSide === "right" && guestView?.yourSide === "left",
+  `rematch swapped the lanes (host=${hostView?.yourSide}, guest=${guestView?.yourSide})`,
+);
 await call("mutation", "rooms:submitCode", {
   code: r3.code,
   sessionId: host,
-  codeText: WEAK_MERGE,
+  codeText: GOOD_MERGE,
 });
 await call("mutation", "rooms:submitCode", {
   code: r3.code,
   sessionId: guest,
-  codeText: GOOD_MERGE,
+  codeText: WEAK_MERGE,
 });
 const fin3 = await waitRoom(r3.code, guest, ["finished", "invalid"]);
 assert(fin3.status === "finished", "rematch finished");

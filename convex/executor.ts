@@ -119,10 +119,30 @@ export const claim = internalMutation({
       return {
         kind: "match" as const,
         runId: run._id,
+        // Generation fence: reports are accepted only while the run's
+        // claimedAt still equals this epoch. A reclaimed run gets a
+        // new epoch, so a vanished executor's late report is ignored.
+        claimEpoch: now,
         code: sub.code,
         functionName: problem.functionName,
         inputs: problem.gates.map((g) => g.input),
       };
+    }
+
+    // Same lease reclaim for practice runs: a practice claim whose
+    // executor vanished must not squat in the (tiny) pending pool and
+    // lock the practice yard for everyone (audit Major-1).
+    const stalePractice = await ctx.db
+      .query("practiceRuns")
+      .withIndex("by_status_created", (q) => q.eq("status", "claimed"))
+      .take(20);
+    for (const run of stalePractice) {
+      if (run.claimedAt !== undefined && now - run.claimedAt > CLAIM_LEASE_MS) {
+        await ctx.db.patch("practiceRuns", run._id, {
+          status: "queued",
+          claimedAt: undefined,
+        });
+      }
     }
 
     const queuedPractice = await ctx.db
@@ -148,6 +168,7 @@ export const claim = internalMutation({
       return {
         kind: "practice" as const,
         practiceId: practice._id,
+        claimEpoch: now,
         code: practice.code,
         functionName: problem.functionName,
         inputs: problem.practiceCases.map((c) => c.input),
@@ -162,11 +183,19 @@ export const reportMatchRun = internalMutation({
   args: {
     runId: v.id("runs"),
     sandboxId: v.optional(v.string()),
+    claimEpoch: v.optional(v.number()),
     results: v.array(gateResult),
   },
   handler: async (ctx, args) => {
     const run = await ctx.db.get("runs", args.runId);
     if (!run || run.status !== "claimed") return { ignored: true };
+    if (
+      args.claimEpoch !== undefined &&
+      run.claimedAt !== args.claimEpoch
+    ) {
+      // Stale generation: the lease expired and the run was re-claimed.
+      return { ignored: true };
+    }
     const room = await ctx.db.get("rooms", run.roomId);
     if (!room) return { ignored: true };
     const problem = getProblem(room.problemId);
@@ -196,7 +225,10 @@ export const reportMatchRun = internalMutation({
         gateIndex: i,
         gateName: gate.name,
         passed,
-        functionMs: r?.functionMs,
+        // The executor validates this already; clamp again here so a
+        // non-finite timing can never reach the record.
+        functionMs:
+          r && Number.isFinite(r.functionMs) ? r.functionMs : undefined,
         errorName: errorName ?? undefined,
         valueJson:
           r?.valueJson != null ? r.valueJson.slice(0, 1000) : undefined,
@@ -216,11 +248,18 @@ export const reportMatchRun = internalMutation({
 export const reportPractice = internalMutation({
   args: {
     practiceId: v.id("practiceRuns"),
+    claimEpoch: v.optional(v.number()),
     results: v.array(gateResult),
   },
   handler: async (ctx, args) => {
     const run = await ctx.db.get("practiceRuns", args.practiceId);
     if (!run || run.status !== "claimed") return { ignored: true };
+    if (
+      args.claimEpoch !== undefined &&
+      run.claimedAt !== args.claimEpoch
+    ) {
+      return { ignored: true };
+    }
     const problem = getProblem(run.problemId);
     if (!problem) return { ignored: true };
     const out = problem.practiceCases.map((c, i) => {
@@ -238,7 +277,8 @@ export const reportPractice = internalMutation({
         expected: c.expected,
         valueJson: r?.valueJson ?? null,
         errorName: r?.errorName ?? "NoResult",
-        functionMs: r?.functionMs ?? 0,
+        functionMs:
+          r && Number.isFinite(r.functionMs) ? r.functionMs : 0,
         passed,
       };
     });
@@ -272,6 +312,7 @@ export const reportInfra = internalMutation({
   args: {
     runId: v.optional(v.id("runs")),
     practiceId: v.optional(v.id("practiceRuns")),
+    claimEpoch: v.optional(v.number()),
     message: v.string(),
   },
   handler: async (ctx, args) => {
@@ -280,6 +321,12 @@ export const reportInfra = internalMutation({
     if (args.runId) {
       const run = await ctx.db.get("runs", args.runId);
       if (!run || run.status !== "claimed") return { ignored: true };
+      if (
+        args.claimEpoch !== undefined &&
+        run.claimedAt !== args.claimEpoch
+      ) {
+        return { ignored: true };
+      }
       await ctx.db.patch("runs", run._id, {
         status: "infra_error",
         infraError: message,
@@ -292,6 +339,12 @@ export const reportInfra = internalMutation({
     if (args.practiceId) {
       const run = await ctx.db.get("practiceRuns", args.practiceId);
       if (!run || run.status !== "claimed") return { ignored: true };
+      if (
+        args.claimEpoch !== undefined &&
+        run.claimedAt !== args.claimEpoch
+      ) {
+        return { ignored: true };
+      }
       await ctx.db.patch("practiceRuns", run._id, {
         status: "infra_error",
         infraError: message,

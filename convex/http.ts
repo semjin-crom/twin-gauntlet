@@ -61,6 +61,7 @@ http.route({
       runId?: string;
       practiceId?: string;
       sandboxId?: string;
+      claimEpoch?: number;
       results?: {
         valueJson: string | null;
         errorName: string | null;
@@ -77,6 +78,7 @@ http.route({
       await ctx.runMutation(internal.executor.reportInfra, {
         runId: body.runId as never,
         practiceId: body.practiceId as never,
+        claimEpoch: body.claimEpoch,
         message: body.infraError,
       });
       return json({ ok: true });
@@ -85,6 +87,7 @@ http.route({
     if (body.kind === "practice" && body.practiceId) {
       await ctx.runMutation(internal.executor.reportPractice, {
         practiceId: body.practiceId as never,
+        claimEpoch: body.claimEpoch,
         results: body.results,
       });
       return json({ ok: true });
@@ -93,6 +96,7 @@ http.route({
       await ctx.runMutation(internal.executor.reportMatchRun, {
         runId: body.runId as never,
         sandboxId: body.sandboxId,
+        claimEpoch: body.claimEpoch,
         results: body.results,
       });
       return json({ ok: true });

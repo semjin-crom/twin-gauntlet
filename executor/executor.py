@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import sys
 import time
@@ -42,13 +43,23 @@ TOKEN = os.environ.get("TG_EXECUTOR_TOKEN", "")
 POLL_SEC = float(os.environ.get("TG_POLL_SEC", "2"))
 CODE_RUN_TIMEOUT_SEC = 20
 
+# The runner's result line carries a fixed marker. Submitted code can
+# print anything to stdout — including JSON that looks like a result —
+# so the executor only ever trusts a line that starts with the marker,
+# and validates every field on it before reporting (see run_one_gate).
+# A forged marker line can still only describe the forger's own run:
+# expectations never enter the sandbox, so it cannot change a verdict
+# or touch the other lane. What it must never do is poison the report
+# to Convex — that is what the field validation below is for.
+RESULT_MARKER = "__TG_RESULT__:"
+
 RUNNER = """
 import base64, json, time
 {code}
 _fn = globals().get({fname})
 _arg = json.loads(base64.b64decode({arg_b64}).decode("utf-8"))
 if _fn is None:
-    print(json.dumps({{"valueJson": None, "error": "FunctionMissing", "ms": 0.0}}))
+    print("__TG_RESULT__:" + json.dumps({{"valueJson": None, "error": "FunctionMissing", "ms": 0.0}}))
 else:
     _t0 = time.monotonic_ns()
     try:
@@ -58,13 +69,13 @@ else:
         _val, _err = None, type(_e).__name__
     _ms = (time.monotonic_ns() - _t0) / 1e6
     if _err is not None:
-        print(json.dumps({{"valueJson": None, "error": _err, "ms": _ms}}))
+        print("__TG_RESULT__:" + json.dumps({{"valueJson": None, "error": _err, "ms": _ms}}))
     else:
         try:
             _vj = json.dumps(_val)
         except (TypeError, ValueError):
             _vj, _err = None, "UnserializableResult"
-        print(json.dumps({{"valueJson": _vj, "error": _err, "ms": _ms}}))
+        print("__TG_RESULT__:" + json.dumps({{"valueJson": _vj, "error": _err, "ms": _ms}}))
 """
 
 
@@ -116,8 +127,17 @@ RESERVED_ERROR_NAMES = {
     "UnserializableResult",
     "UnparsableResult",
     "FunctionMissing",
+    "OversizedResult",
 }
 ERROR_NAME_MAX = 64
+
+# A gate's raw return value is reported to Convex and stored (Convex
+# keeps the first 1,000 chars for the record). Anything larger is a
+# failed gate, never a bigger report: an unbounded valueJson used to
+# make the report itself fail on Convex's size limits, and the job
+# exception handler then voided the match as an arena fault — a
+# losing code could turn its match into a no-contest (audit C-2).
+VALUE_JSON_MAX = 2000
 
 
 def sanitize_error_name(name) -> str | None:
@@ -137,7 +157,15 @@ def is_timeout_error(e: Exception) -> bool:
 def run_one_gate(sandbox, code: str, function_name: str, arg) -> dict:
     """One code_run for one gate. Code-side failures come back in-band;
     only API-level problems raise (timeout is converted to a gate
-    failure, everything else propagates as an infra error)."""
+    failure, everything else propagates as an infra error).
+
+    The result is read from the LAST stdout line carrying
+    RESULT_MARKER — never from an unmarked line, so a bare JSON line
+    printed by the submitted code (with or without a following
+    sys.exit) is ignored. Every field of the marked line is validated
+    before it is reported: a non-finite `ms` or an oversized
+    `valueJson` makes the gate a code-side failure, not a poisoned
+    report (audit C-2)."""
     src = RUNNER.format(
         code=code,
         fname=json.dumps(function_name),
@@ -151,22 +179,60 @@ def run_one_gate(sandbox, code: str, function_name: str, arg) -> dict:
         if is_timeout_error(e):
             return {"valueJson": None, "errorName": "Timeout", "functionMs": 0.0}
         raise
-    lines = [ln for ln in (resp.result or "").strip().splitlines() if ln.strip()]
-    if not lines:
-        return {"valueJson": None, "errorName": "NoResult", "functionMs": 0.0}
+    lines = [ln for ln in (resp.result or "").splitlines() if ln.strip()]
+    marked = [ln for ln in lines if ln.strip().startswith(RESULT_MARKER)]
+    if not marked:
+        # No result line at all: the code failed to load (syntax error,
+        # top-level raise, SystemExit before the runner could answer).
+        return {"valueJson": None, "errorName": "LoadError", "functionMs": 0.0}
     try:
-        parsed = json.loads(lines[-1])
+        parsed = json.loads(marked[-1].strip()[len(RESULT_MARKER):])
     except (ValueError, TypeError):
-        # The code failed to load (syntax error, top-level raise, ...):
-        # the traceback is the last output, not our JSON line.
         return {"valueJson": None, "errorName": "LoadError", "functionMs": 0.0}
     if not isinstance(parsed, dict) or "error" not in parsed:
         return {"valueJson": None, "errorName": "LoadError", "functionMs": 0.0}
+    ms = parsed.get("ms")
+    if (
+        not isinstance(ms, (int, float))
+        or isinstance(ms, bool)
+        or not math.isfinite(ms)
+    ):
+        # Python's json parser accepts Infinity/NaN literals; a forged
+        # line carrying one used to make the Convex report fail and
+        # void the match. Treat it as a broken result instead.
+        return {"valueJson": None, "errorName": "LoadError", "functionMs": 0.0}
+    value_json = parsed.get("valueJson")
+    if value_json is not None and (
+        not isinstance(value_json, str) or len(value_json) > VALUE_JSON_MAX
+    ):
+        return {
+            "valueJson": None,
+            "errorName": "OversizedResult",
+            "functionMs": float(ms),
+        }
     return {
-        "valueJson": parsed.get("valueJson"),
+        "valueJson": value_json,
         "errorName": sanitize_error_name(parsed.get("error")),
-        "functionMs": float(parsed.get("ms") or 0.0),
+        "functionMs": float(ms),
     }
+
+
+def report_results(payload: dict) -> bool:
+    """Report gate results, retrying transient failures. Returns False
+    if the report never landed: the caller then leaves the run claimed
+    (the server-side lease recycles it for a fresh attempt) instead of
+    voiding the match over a reporting glitch (audit C-2)."""
+    for attempt in range(3):
+        try:
+            report(payload)
+            return True
+        except Exception as e:  # noqa: BLE001
+            print(
+                f"[executor] results report failed (attempt {attempt + 1}/3): {e}",
+                flush=True,
+            )
+            time.sleep(2)
+    return False
 
 
 def execute_job(client, job: dict) -> None:
@@ -176,17 +242,35 @@ def execute_job(client, job: dict) -> None:
         if kind == "match"
         else {"kind": "practice", "practiceId": job["practiceId"]}
     )
+    # Generation fence: the server accepts our reports only while the
+    # run's claimedAt still equals the epoch we were handed at claim
+    # time. If the lease expired and the run was re-claimed, our late
+    # report is ignored instead of crossing results.
+    if job.get("claimEpoch") is not None:
+        target["claimEpoch"] = job["claimEpoch"]
     sandbox = None
     try:
         rec: dict = {}
         sandbox = create_sandbox(client, rec)
+        if rec.get("networkBlockAll") is not True:
+            # Isolation is a precondition for running submitted code.
+            # Fail as an arena fault; the sandbox is deleted below.
+            raise RuntimeError(
+                "sandbox created without network_block_all; refusing to run"
+            )
         patch_sandbox_proxy(sandbox)
         results = [
             run_one_gate(sandbox, job["code"], job["functionName"], arg)
             for arg in job["inputs"]
         ]
-        report({**target, "sandboxId": sandbox.id, "results": results})
-        print(f"[executor] {kind} done: {len(results)} gates", flush=True)
+        if report_results({**target, "sandboxId": sandbox.id, "results": results}):
+            print(f"[executor] {kind} done: {len(results)} gates", flush=True)
+        else:
+            print(
+                f"[executor] {kind}: results report never landed; "
+                "leaving the run to the claim lease",
+                flush=True,
+            )
     except Exception as e:  # noqa: BLE001 — report as infra, keep looping
         message = f"{type(e).__name__}: {str(e)[:200]}"
         try:

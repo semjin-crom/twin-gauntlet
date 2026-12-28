@@ -84,6 +84,17 @@ function sideOf(
   return null;
 }
 
+// Session ids the arena itself uses (preset lanes, the solo baseline).
+// They are public knowledge — the preset codes ship in the repo — so a
+// visitor presenting one must never be treated as that lane's fighter
+// (audit Minor: third parties could otherwise rematch/retry preset
+// records, or submit as the baseline).
+const RESERVED_SESSIONS = new Set(["preset-left", "preset-right", "baseline"]);
+
+function assertOwnSession(sessionId: string) {
+  if (RESERVED_SESSIONS.has(sessionId)) throw new Error("Bad session.");
+}
+
 /** Create the run rows for both sides and move the room out of waiting. */
 export async function startMatch(ctx: MutationCtx, room: Doc<"rooms">) {
   const now = Date.now();
@@ -123,6 +134,7 @@ export const createRoom = mutation({
     const problem = getProblem(args.problemId);
     if (!problem) throw new Error("Unknown problem.");
     if (args.sessionId.length < 8) throw new Error("Bad session.");
+    assertOwnSession(args.sessionId);
     const count = await bumpDailyCounter(ctx, "rooms");
     if (count > DAILY_ROOM_CAP) {
       throw new Error("The arena is closed for today. Come back tomorrow.");
@@ -144,6 +156,32 @@ export const createRoom = mutation({
   },
 });
 
+// Preset matches are unauthenticated and start a real (paid) match,
+// so they get their own brakes on top of the shared daily room cap
+// (audit Major-8): a fresh preset room created moments ago is simply
+// re-served to the next click instead of spawning another match, and
+// the number of preset rooms per day is capped separately.
+const PRESET_DEDUPE_MS = 120_000;
+const PRESET_DAILY_CAP = 100;
+
+async function newestPresetRoom(
+  ctx: { db: DatabaseReader },
+): Promise<Doc<"rooms"> | null> {
+  let newest: Doc<"rooms"> | null = null;
+  for (const status of ["waiting", "preparing", "running", "finished"] as const) {
+    const rooms = await ctx.db
+      .query("rooms")
+      .withIndex("by_status_created", (q) => q.eq("status", status))
+      .order("desc")
+      .take(5);
+    for (const room of rooms) {
+      if (room.mode !== "preset") continue;
+      if (!newest || room.createdAt > newest.createdAt) newest = room;
+    }
+  }
+  return newest;
+}
+
 /**
  * The one-click preset match: both sample codes (PRESET_MATCH) are
  * sealed by the arena itself and the match starts immediately, so a
@@ -156,6 +194,18 @@ export const createPresetMatch = mutation({
   handler: async (ctx) => {
     const problem = getProblem(PRESET_MATCH.problemId);
     if (!problem) throw new Error("Unknown problem.");
+    const recent = await newestPresetRoom(ctx);
+    if (recent && Date.now() - recent.createdAt < PRESET_DEDUPE_MS) {
+      // A preset match was just started (or just carved): send this
+      // click to the same room instead of spending another match.
+      return { code: recent.code };
+    }
+    const presetCount = await bumpDailyCounter(ctx, "preset");
+    if (presetCount > PRESET_DAILY_CAP) {
+      throw new Error(
+        "The preset matches are done for today. Create a room to play.",
+      );
+    }
     const count = await bumpDailyCounter(ctx, "rooms");
     if (count > DAILY_ROOM_CAP) {
       throw new Error("The arena is closed for today. Come back tomorrow.");
@@ -220,6 +270,7 @@ export const arenaStatus = query({
 export const joinRoom = mutation({
   args: { code: v.string(), sessionId: v.string(), name: v.string() },
   handler: async (ctx, args) => {
+    assertOwnSession(args.sessionId);
     const room = await getRoomByCode(ctx, args.code);
     if (!room) throw new Error("No room with that code.");
     const mine = sideOf(room, args.sessionId);
@@ -248,6 +299,7 @@ export const submitCode = mutation({
     if (args.codeText.length > CODE_MAX) {
       throw new Error(`Code is limited to ${CODE_MAX} characters.`);
     }
+    assertOwnSession(args.sessionId);
     const room = await getRoomByCode(ctx, args.code);
     if (!room) throw new Error("No room with that code.");
     if (room.status !== "waiting") {
@@ -282,6 +334,12 @@ export const submitCode = mutation({
         code: problem.baselineCode,
         submittedAt: now,
       });
+      if ((await activeMatchCount(ctx)) >= MAX_ACTIVE_MATCHES) {
+        // Same rule as duels (audit Major-2): the cap holds on every
+        // entry path. Both codes stay sealed; the sweep starts the
+        // match when a slot frees.
+        return { started: false, busy: true };
+      }
       await startMatch(ctx, room);
       return { started: true };
     }
@@ -308,6 +366,7 @@ export const submitCode = mutation({
 export const retryMatch = mutation({
   args: { code: v.string(), sessionId: v.string() },
   handler: async (ctx, args) => {
+    assertOwnSession(args.sessionId);
     const room = await getRoomByCode(ctx, args.code);
     if (!room) throw new Error("No room with that code.");
     if (!sideOf(room, args.sessionId)) {
@@ -315,6 +374,11 @@ export const retryMatch = mutation({
     }
     if (room.status !== "invalid" || room.invalidKind !== "infra") {
       throw new Error("Only a match voided by an arena fault can be run again.");
+    }
+    if ((await activeMatchCount(ctx)) >= MAX_ACTIVE_MATCHES) {
+      // The cap holds here too (audit Major-2) — checked before the
+      // old runs are deleted, so a refused retry changes nothing.
+      throw new Error("The arena is full right now. Try again in a little while.");
     }
     const runs = await ctx.db
       .query("runs")
@@ -336,6 +400,7 @@ export const retryMatch = mutation({
 export const rematch = mutation({
   args: { code: v.string(), sessionId: v.string() },
   handler: async (ctx, args) => {
+    assertOwnSession(args.sessionId);
     const room = await getRoomByCode(ctx, args.code);
     if (!room) throw new Error("No room with that code.");
     if (!sideOf(room, args.sessionId)) {
@@ -354,15 +419,21 @@ export const rematch = mutation({
     }
     const code = await findFreeRoomCode(ctx);
     const now = Date.now();
+    // Duel rematches swap the lanes (as hackathon.md has always
+    // said): the second match is not a replay of the first. Solo
+    // rooms keep their shape — the right lane there is the baseline,
+    // not a person, so there is nothing to swap.
+    const swap =
+      room.mode === "duel" && room.guestSessionId !== undefined;
     const newId: Id<"rooms"> = await ctx.db.insert("rooms", {
       code,
       mode: room.mode,
       problemId: room.problemId,
       testVersion: room.testVersion,
-      hostSessionId: room.hostSessionId,
-      hostName: room.hostName,
-      guestSessionId: room.guestSessionId,
-      guestName: room.guestName,
+      hostSessionId: swap ? room.guestSessionId! : room.hostSessionId,
+      hostName: swap ? (room.guestName ?? room.hostName) : room.hostName,
+      guestSessionId: swap ? room.hostSessionId : room.guestSessionId,
+      guestName: swap ? room.hostName : room.guestName,
       status: "waiting",
       createdAt: now,
       expiresAt: now + ROOM_TTL_MS,
@@ -420,9 +491,15 @@ export const getRoom = query({
       .withIndex("by_room", (q) => q.eq("roomId", room._id))
       .collect();
 
+    // Code-publication rule (decided 2026-12-28, pre-submission
+    // audit C-3; stated in the UI before sealing and in the README):
+    // when a match finishes, both codes become part of the public
+    // carved record — that is what "View both codes" is. If the arena
+    // voids a match (invalid), the codes are NOT revealed: the match
+    // does not count, and neither fighter published anything by
+    // having their run interrupted.
     const revealCodes =
-      (room.status === "finished" || room.status === "invalid") &&
-      room.startedAt !== undefined;
+      room.status === "finished" && room.startedAt !== undefined;
 
     const buildSide = async (
       side: "left" | "right",

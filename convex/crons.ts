@@ -74,6 +74,62 @@ export const sweep = internalMutation({
         }
       }
     }
+
+    // Matches that started long ago and never resolved — including
+    // rooms whose runs were never even claimed (the executor was away
+    // when the match started). A real match resolves in minutes; after
+    // 30 minutes the room is voided honestly instead of holding its
+    // arena slot forever (audit Major-6).
+    for (const status of ["preparing", "running"] as const) {
+      const stuck = await ctx.db
+        .query("rooms")
+        .withIndex("by_status_created", (q) => q.eq("status", status))
+        .take(50);
+      for (const room of stuck) {
+        if (
+          room.startedAt !== undefined &&
+          now - room.startedAt > 30 * 60 * 1000
+        ) {
+          const runs = await ctx.db
+            .query("runs")
+            .withIndex("by_room", (q) => q.eq("roomId", room._id))
+            .collect();
+          for (const run of runs) {
+            if (run.status === "queued" || run.status === "claimed") {
+              await ctx.db.patch("runs", run._id, {
+                status: "infra_error",
+                infraError: "Match voided by the arena sweep.",
+                finishedAt: now,
+              });
+            }
+          }
+          await ctx.db.patch("rooms", room._id, {
+            status: "invalid",
+            invalidKind: "infra",
+            invalidReason:
+              "The arena faltered before a verdict could be carved. This match does not count.",
+            finishedAt: now,
+          });
+        }
+      }
+    }
+
+    // Practice claims get the same backstop (the claim lease normally
+    // recycles them first): a vanished executor must not squat in the
+    // pending pool and lock the practice yard (audit Major-1).
+    const claimedPractice = await ctx.db
+      .query("practiceRuns")
+      .withIndex("by_status_created", (q) => q.eq("status", "claimed"))
+      .take(50);
+    for (const run of claimedPractice) {
+      if (run.claimedAt !== undefined && now - run.claimedAt > 30 * 60 * 1000) {
+        await ctx.db.patch("practiceRuns", run._id, {
+          status: "infra_error",
+          infraError: "Executor never reported back.",
+          finishedAt: now,
+        });
+      }
+    }
   },
 });
 
