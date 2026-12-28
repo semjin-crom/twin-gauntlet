@@ -1045,18 +1045,24 @@ export default function Room({
               </table>
             </div>
             <p className="record-note">
-              Both lanes ran under identical conditions — one fresh Daytona
-              sandbox each (ids above), same size, network blocked, deleted
-              after the run. Execution time is shown for reference: the
+              Both lanes ran under identical conditions — each lane
+              started in one fresh Daytona sandbox, same size, network
+              blocked. The ids above are the sandboxes each lane finished
+              in: if a lane&rsquo;s sandbox vanished mid-run and its gate
+              was retried, the lane finished in a replacement sandbox.
+              Execution time is shown for reference: the
               per-gate times are the functions&rsquo; own, and
               &ldquo;Execution&rdquo; is each lane&rsquo;s run as the arena
               clocked it — from the moment the executor claimed the lane
               to the moment it reported back. Sandbox creation happens
               inside that window (the executor builds the sandbox after
-              claiming the lane); deletion happens after the report, so
-              it is not counted. The gate-by-gate presentation on this
-              page is slower than the run by design. The match is decided by
-              gates passed only; equal gates are a draw.
+              claiming the lane, and a replacement the same way); the
+              finishing sandbox is deleted after the report, so its
+              deletion is not counted, while a replaced sandbox&rsquo;s
+              deletion is attempted at replacement time. The gate-by-gate
+              presentation on this page is slower than the run by design.
+              The match is decided by gates passed only; equal gates are
+              a draw.
             </p>
           </section>
         </>

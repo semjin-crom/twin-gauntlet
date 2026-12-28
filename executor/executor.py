@@ -206,37 +206,82 @@ def is_timeout_error(e: Exception) -> bool:
 class SandboxGoneError(Exception):
     """The sandbox for this run ceased to exist mid-flight (deleted,
     stopped, OOM-killed). Raised out of run_one_gate; execute_job
-    does NOT immediately blame the code — the error's shape says the
-    sandbox is gone, not who made it gone. execute_job retries the
-    gate once in a fresh sandbox: if the retry runs, the platform
-    lost the first sandbox (transient, match continues); if the
-    fresh sandbox dies the same way on the same gate, the code
-    killed it, and only then is the run scored as the code's own
-    failure (this gate and every remaining gate become LoadError,
-    reported normally, so the match is decided, not voided).
-    (final audit C-2 (b); retry attribution per the diff audit's
-    conditions.)"""
+    does NOT blame the code — the error's shape says the sandbox
+    is gone, not who made it gone, and this worker never scores a
+    disappearance against the code. execute_job retries the gate
+    once in a fresh sandbox (one absorbed disappearance per run;
+    see MAX_GONE_RETRIES_PER_RUN for the lease arithmetic): if
+    the retry runs, the first loss is treated as the platform's
+    transient and the match continues on the fresh sandbox. If
+    the fresh sandbox dies the same way on the same gate, or a
+    second disappearance happens later in the same run, the cause
+    is unattributable from anything the worker can observe, so
+    the run is reported as an arena fault: the match is voided,
+    the codes stay sealed, nobody loses. That is an adopted rule,
+    not an observation of cause — the retry observes recurrence,
+    nothing more. Known limit, stated rather than hidden: a code
+    that could reliably make two sandboxes vanish could force
+    voided matches; a void is never a win, and voids are on the
+    record. (final audit C-2 (b); retry rule per the diff audit's
+    conditions, unattributable-loss rule per the final-
+    confirmation audit's late-arriving review.)"""
+
+
+# Claim-lease budget (convex/executor.ts: CLAIM_LEASE_MS = 240 s).
+# A run's worst case must stay inside the lease: past it, the run
+# is re-claimed under a new epoch, the in-flight report is fenced
+# off as stale, and the sweep eventually voids the match — the
+# lease regression the final-confirmation audit found in the first
+# retry design, where every gate could retry and the worst case
+# ran past the lease. The arithmetic with one absorbed
+# disappearance per run:
+#   code_runs per run <= 7 gates + 1 retry = 8, at the 20 s cap
+#     -> at most 160 s of execution;
+#   sandbox creations <= 2 (initial + one replacement), measured
+#     ~1.5 s each — even at ten times that, the total stays
+#     ~190 s, inside the 240 s lease with the report's own
+#     retries still to spare in practice.
+# So one absorbed disappearance per run is all the lease affords.
+# A second disappearance anywhere in the run is reported as an
+# arena fault (see SandboxGoneError), never guessed at.
+MAX_GONE_RETRIES_PER_RUN = 1
 
 
 def is_sandbox_gone_error(e: Exception) -> bool:
     """True when a code_run failure says the sandbox itself is gone.
 
-    Measured shapes (2026-12-28, live probe over the executor's own
-    proxy-patched path): a deleted sandbox makes code_run raise
-    NotFoundException whose text carries Daytona error code
+    Measured shapes (2026-12-28, live probes over the executor's
+    own proxy-patched path): a deleted sandbox makes code_run
+    raise NotFoundException whose text carries Daytona error code
     SANDBOX_NOT_FOUND; a stopped one raises BadRequestException
-    carrying SANDBOX_NOT_RUNNING. The matcher keys on exactly those
-    two error-code strings — not on the exception type name alone,
-    so a generic 404 from anywhere else in the stack can never be
-    mistaken for a vanished sandbox (the diff audit's review noted
-    the type-name branch was broader than the measured shapes).
-    This matcher only decides that the gate earns a fresh-sandbox
-    retry (see SandboxGoneError) — attribution is decided by
-    whether the retry dies the same way. Everything that does not
-    match — auth, rate limits, 5xx, transport failures — stays an
-    infra error: the arena, not the code, failed."""
+    carrying SANDBOX_NOT_RUNNING; and a sandbox deleted from
+    outside WHILE a code_run is in flight makes the toolbox
+    proxy answer ServiceException (502) Bad Gateway — no error
+    code, the backend simply being gone mid-request (measured
+    in the final-confirmation follow-up's live deletion tests:
+    the same physical event produced the 404 shape when the
+    deletion landed between gates and the 502 shape when it
+    landed mid-request). The matcher keys on those measured
+    shapes — the two error-code strings, plus the 502 Bad
+    Gateway text, which in this call site (code_run only) means
+    the sandbox's backend was unreachable; a transient proxy
+    failure of any other origin is indistinguishable from it
+    here, and the retry is the right response to both. The
+    matcher does NOT key on the exception type name alone, so a
+    generic 404 from anywhere else in the stack can never be
+    mistaken for a vanished sandbox (the diff audit's review
+    noted the type-name branch was broader than the measured
+    shapes). This matcher only decides that the gate earns the
+    run's one fresh-sandbox retry (see SandboxGoneError); it
+    never decides blame. Everything that does not match — auth,
+    rate limits, other 5xx, transport failures — stays an infra
+    error: the arena, not the code, failed."""
     lowered = f"{type(e).__name__}: {e}".lower()
-    return "sandbox_not_found" in lowered or "sandbox_not_running" in lowered
+    return (
+        "sandbox_not_found" in lowered
+        or "sandbox_not_running" in lowered
+        or "bad gateway" in lowered
+    )
 
 
 def open_sandbox(client):
@@ -416,30 +461,35 @@ def execute_job(client, job: dict) -> None:
     try:
         sandbox = open_sandbox(client)
         results = []
-        sandbox_gone = False
+        gone_retries = 0
         for arg in job["inputs"]:
-            if sandbox_gone:
-                # The code killed two sandboxes on an earlier gate;
-                # the remaining gates never ran. They fail as
-                # LoadError so the match is still decided on the
-                # gates that did run.
-                results.append(
-                    {"valueJson": None, "errorName": "LoadError", "functionMs": 0.0}
-                )
-                continue
             try:
                 results.append(
                     run_one_gate(sandbox, job["code"], job["functionName"], arg)
                 )
             except SandboxGoneError as gone:
-                # Attribution by retry (diff audit condition
-                # on C-2 (b)): the error says the sandbox is gone,
-                # not who made it gone. Retry this gate once in a
-                # fresh sandbox. If the retry runs, the platform
-                # lost the first sandbox — adopt the fresh one and
-                # continue. If the fresh sandbox dies the same way
-                # on the same gate, the code killed it: score the
-                # run as the code's own failure.
+                # The error says the sandbox is gone, not who made
+                # it gone, so the disappearance itself is never
+                # scored. The run may absorb ONE disappearance
+                # (MAX_GONE_RETRIES_PER_RUN — all the claim lease
+                # affords): retry this gate in a fresh sandbox.
+                # If the retry runs, the first loss is treated as
+                # the platform's transient and the match continues
+                # on the fresh sandbox. If the fresh sandbox dies
+                # the same way on the same gate, or the run has
+                # already absorbed its one disappearance, the
+                # cause is unattributable from anything observable
+                # here: raise out to the infra report below, which
+                # voids the match with the codes still sealed
+                # (SandboxGoneError carries the rule and its
+                # known limit).
+                if gone_retries >= MAX_GONE_RETRIES_PER_RUN:
+                    raise SandboxGoneError(
+                        "sandbox vanished again in the same run and "
+                        "the run's one retry is already spent; the "
+                        "cause is unattributable — arena fault"
+                    ) from gone
+                gone_retries += 1
                 print(
                     f"[executor] {kind}: sandbox vanished mid-run ({gone}); "
                     "retrying the gate once in a fresh sandbox",
@@ -457,26 +507,17 @@ def execute_job(client, job: dict) -> None:
                             sandbox, job["code"], job["functionName"], arg
                         )
                     )
-                    print(
-                        f"[executor] {kind}: retry ran; "
-                        "the platform lost the first sandbox",
-                        flush=True,
-                    )
-                except SandboxGoneError:
-                    print(
-                        f"[executor] {kind}: fresh sandbox died the same "
-                        "way; the code killed it — remaining gates "
-                        "fail as LoadError",
-                        flush=True,
-                    )
-                    sandbox_gone = True
-                    results.append(
-                        {
-                            "valueJson": None,
-                            "errorName": "LoadError",
-                            "functionMs": 0.0,
-                        }
-                    )
+                except SandboxGoneError as gone_again:
+                    raise SandboxGoneError(
+                        "fresh sandbox vanished the same way on the "
+                        "same gate's retry; the cause is "
+                        "unattributable — arena fault"
+                    ) from gone_again
+                print(
+                    f"[executor] {kind}: retry ran; treating the "
+                    "first loss as a platform transient",
+                    flush=True,
+                )
         if report_results({**target, "sandboxId": sandbox.id, "results": results}):
             print(f"[executor] {kind} done: {len(results)} gates", flush=True)
         else:

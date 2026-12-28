@@ -55,31 +55,50 @@ the browser and the Convex backend never see it.
   oversized values, strings UTF-8 cannot encode) fails its own
   gates as a code-side failure. It can never break the report
   itself or void the match.
-- Abnormal ends are attributed by a retry, not by the error's
-  shape alone — the shape says the sandbox is gone, not who made
-  it gone. If a lane's sandbox itself disappears mid-run —
-  Daytona's `SANDBOX_NOT_FOUND` / `SANDBOX_NOT_RUNNING` errors,
-  probed live — that gate is retried once in a fresh sandbox. If
-  the retry runs, the platform lost the first sandbox and the
-  match continues on the fresh one. If the fresh sandbox dies the
-  same way on the same gate, the code killed it (submitted code
-  can, e.g. by exhausting the sandbox's memory), the run is
-  scored as that code's own failure — its remaining gates fail
-  and the match finishes. Every other execution fault (API
-  errors, transport failures, sandbox creation problems) is an
-  arena fault and voids the match. One retry per gate is the
-  whole attribution test: it cannot catch a code that kills its
-  sandbox only intermittently, and a code-caused abnormal end in
-  any other shape still voids the match rather than lose it.
-  Those limits are known and stated here, not hidden.
-- Each lane gets one fresh sandbox (1 vCPU / 1 GiB, network
-  blocked), deleted after the run. Sandbox creation fails closed:
-  if the platform ever refused the network block, the executor
-  refuses to run and the match is voided as an arena fault rather
-  than executed unisolated. The record carries both sandbox ids and
-  each lane's run time — measured from the executor's claim to its
-  report, with deletion after the report and outside the number —
-  so the identical-conditions claim is checkable, not just stated.
+- A vanished sandbox is never scored against the code on the
+  error's shape alone — the shape says the sandbox is gone, not
+  who made it gone. If a lane's sandbox itself disappears
+  mid-run — Daytona's `SANDBOX_NOT_FOUND` /
+  `SANDBOX_NOT_RUNNING` errors, or the toolbox proxy's 502
+  Bad Gateway when a sandbox is deleted mid-request, all
+  probed live — that gate is
+  retried once in a fresh sandbox (one absorbed disappearance
+  per run; the claim lease affords no more — the executor's
+  source carries the arithmetic). If the retry runs, the first
+  loss is treated as the platform's transient and the match
+  continues on the fresh sandbox. If the fresh sandbox dies
+  the same way on the same gate, or a second sandbox
+  disappears later in the same run, the cause cannot be
+  attributed from anything the arena can observe, so the
+  match is voided as an arena fault instead of decided by a
+  guess: the codes stay sealed and nobody loses. This is an
+  adopted rule, not an observation of cause — the retry
+  observes whether the loss recurs, nothing more. Its limits
+  are stated, not hidden: a code that could reliably make two
+  sandboxes vanish could force voided matches (a void is
+  never a win, and voids are on the record); the retry runs
+  in a fresh sandbox, so a code whose behaviour depends on
+  files accumulated inside its lane's first sandbox is not
+  re-run equivalently, and the retry's outcome can differ
+  from the original's for that reason alone; and a
+  code-caused abnormal end in any other shape still voids
+  the match rather than lose it — as does every other
+  execution fault (API errors, transport failures, sandbox
+  creation problems).
+- Each lane starts in one fresh sandbox (1 vCPU / 1 GiB,
+  network blocked). If that sandbox vanishes and the gate is
+  retried (above), the lane finishes in a replacement
+  sandbox; the record carries the id of the sandbox each lane
+  finished in, not the vanished one. Sandbox creation fails
+  closed: if the platform ever refused the network block, the
+  executor refuses to run and the match is voided as an arena
+  fault rather than executed unisolated. The record also
+  carries each lane's run time — measured from the executor's
+  claim to its report. The finishing sandbox is deleted after
+  the report, outside that number; a replaced sandbox's
+  deletion is attempted at replacement time, before the
+  report. So the identical-conditions claim is checkable, not
+  just stated.
 - The executor heartbeats every 30 s; the lobby shows live status
   and, when no executor is up, offers the latest carved record as a
   clearly labeled replay instead of pretending to run live.

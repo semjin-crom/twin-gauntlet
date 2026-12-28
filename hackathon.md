@@ -26,10 +26,12 @@ shown for reference only and never decides; equal gates are a draw.
 - **Carved records:** every finished match is a public record at a
   shareable URL, including both codes (publication is stated on the
   sealing screen before anyone submits; a match the arena voids
-  reveals nothing). The record names both Daytona sandbox ids and
-  each lane's run time — measured from the executor's claim to its
-  report, deletion after the report — so the identical-conditions
-  claim is checkable. When the match was decided, it also calls out
+  reveals nothing). The record names the Daytona sandbox id each
+  lane finished in and each lane's run time — measured from the
+  executor's claim to its report; the finishing sandbox is deleted
+  after the report, and a replaced sandbox's deletion is attempted
+  when it is replaced — so the identical-conditions claim is
+  checkable. When the match was decided, it also calls out
   the first gate the two codes parted on: the input, the expected
   output, and what each code actually returned.
 - If the execution worker is down, the lobby says so and offers the
@@ -47,24 +49,38 @@ inside Convex and never enter a sandbox or the executor.
   queue, verdicts, public records, and the static hosting for the
   React front end. An hourly sweep expires stale rooms, starts
   queued matches, and voids matches whose executor never reported.
-- **Daytona** runs the code: one fresh sandbox per lane per match,
-  created, executed and deleted by a small worker that bridges
-  Convex and the Daytona API. Sandbox creation fails closed — if
-  the network block were ever refused, the worker refuses to run
-  the code. The Daytona key never reaches the browser or the
-  Convex backend. Abnormal ends are attributed by a retry, not
-  by the error's shape alone: if a lane's sandbox itself
-  disappears mid-run (Daytona's `SANDBOX_NOT_FOUND` /
-  `SANDBOX_NOT_RUNNING` errors, probed live), that gate is
-  retried once in a fresh sandbox — if the retry runs, the
-  platform lost the sandbox and the match continues; if the
-  fresh sandbox dies the same way on the same gate, the code
-  killed it, the run is scored as that code's own failure, and
-  the match finishes. Every other execution fault is an arena
-  fault and voids the match. One retry per gate is the whole
-  attribution test: it cannot catch a code that kills its
-  sandbox only intermittently, and a code-caused abnormal end in
-  any other shape still voids the match rather than lose it.
+- **Daytona** runs the code: each lane starts in one fresh
+  sandbox per match, created, executed and deleted by a small
+  worker that bridges Convex and the Daytona API; if a sandbox
+  vanishes and its gate is retried, the lane finishes in a
+  replacement sandbox and the record names the replacement.
+  Sandbox creation fails closed — if the network block were
+  ever refused, the worker refuses to run the code. The
+  Daytona key never reaches the browser or the Convex backend.
+  A vanished sandbox is never scored against the code on the
+  error's shape alone: if a lane's sandbox itself disappears
+  mid-run (Daytona's `SANDBOX_NOT_FOUND` /
+  `SANDBOX_NOT_RUNNING` errors, or the toolbox proxy's 502
+  Bad Gateway when a sandbox is deleted mid-request — all
+  probed live), that gate is
+  retried once in a fresh sandbox — one absorbed disappearance
+  per run, all the worker's claim lease affords. If the retry
+  runs, the loss is treated as the platform's transient and
+  the match continues. If the fresh sandbox dies the same way
+  on the same gate, or a second sandbox disappears later in
+  the same run, the cause cannot be attributed from anything
+  the arena can observe, so the match is voided as an arena
+  fault: the codes stay sealed and nobody loses. That is an
+  adopted rule, not an observation of cause — the retry
+  observes whether the loss recurs, nothing more. Known
+  limits: a code that could reliably make two sandboxes
+  vanish could force voided matches (a void is never a win,
+  and voids are on the record); the retry runs in a fresh
+  sandbox, so code whose behaviour depends on files
+  accumulated inside its first sandbox is not re-run
+  equivalently; and a code-caused abnormal end in any other
+  shape still voids the match rather than lose it, as does
+  every other execution fault.
 
 ## Build log
 
@@ -109,10 +125,36 @@ inside Convex and never enter a sandbox or the executor.
   with two conditions, both now implemented. (1) Attribution of a vanished
   sandbox is decided by a fresh-sandbox retry of the gate, as
   described under "How the partners are used" — an error's shape
-  alone no longer scores a run as the code's failure, so a
-  platform-side loss is not counted against submitted code.
+  alone no longer scores a run as the code's failure. (This
+  entry originally closed with the stronger claim that a
+  platform-side loss is not counted against submitted code;
+  the final-confirmation follow-up below records why that
+  stated the rule more strongly than the implementation
+  warrants, and how the rule was tightened.)
   (2) Preset-match dedupe no longer scans a window of recent
   rooms: a single pointer row names the in-flight preset room,
   so the dedupe holds no matter how many other rooms were
   created since (the previous take(100) scan could be
   overflowed).
+- **2026-12-28 — Final-confirmation follow-up.** The closure
+  audit of the items above closed the surrogate path, the
+  preset dedupe and the lobby wording, but found the retry
+  had brought a regression of its own: with a retry available
+  on every gate, a run's worst case could exceed the worker's
+  240-second claim lease, stranding its report behind the
+  generation fence until the sweep voided the match — the
+  same family of path the audits had closed twice before.
+  The retry is now capped at one absorbed disappearance per
+  run, which bounds a run at eight code runs (160 seconds)
+  plus two sandbox creations, inside the lease; the bound is
+  exercised by a fake-sandbox drive of the worker and by live
+  matches whose sandboxes are deleted from outside mid-run.
+  The same audit's late-arriving review set the second
+  condition implemented here: a disappearance the retry
+  cannot resolve is no longer scored as the code's failure
+  at all — the match is voided as an arena fault instead,
+  with the known limit (a code that could reliably make two
+  sandboxes vanish could force voids; a void is never a win)
+  stated under "How the partners are used". The record's
+  sandbox wording now also matches what a retried lane
+  actually does.
