@@ -101,7 +101,9 @@ export default function Lobby({ sessionId, goRoom }: LobbyProps) {
         gates in separate Daytona sandboxes — the code that opens
         more gates wins, and the judges&rsquo; record shows exactly how.
         Gate inputs stay out of sight until the record is carved, and the
-        expected answers never leave the judges&rsquo; side of the wall.
+        expected answers stay behind the judges&rsquo; wall while the
+        match runs — once the verdict is carved, the record reveals the
+        expected answer for the one gate where the match turned.
         Speed never decides; equal gates are a draw.
       </p>
 

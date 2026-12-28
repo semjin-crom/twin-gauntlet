@@ -50,6 +50,28 @@ inside the executor's process (injected from a vault at launch);
 the browser and the Convex backend never see it.
 
 - One gate = one code run inside the sandbox, 20 s budget.
+- Result lines are validated field by field before anything is
+  reported: a forged or corrupt result line (impossible timings,
+  oversized values, strings UTF-8 cannot encode) fails its own
+  gates as a code-side failure. It can never break the report
+  itself or void the match.
+- Abnormal ends are attributed by a retry, not by the error's
+  shape alone — the shape says the sandbox is gone, not who made
+  it gone. If a lane's sandbox itself disappears mid-run —
+  Daytona's `SANDBOX_NOT_FOUND` / `SANDBOX_NOT_RUNNING` errors,
+  probed live — that gate is retried once in a fresh sandbox. If
+  the retry runs, the platform lost the first sandbox and the
+  match continues on the fresh one. If the fresh sandbox dies the
+  same way on the same gate, the code killed it (submitted code
+  can, e.g. by exhausting the sandbox's memory), the run is
+  scored as that code's own failure — its remaining gates fail
+  and the match finishes. Every other execution fault (API
+  errors, transport failures, sandbox creation problems) is an
+  arena fault and voids the match. One retry per gate is the
+  whole attribution test: it cannot catch a code that kills its
+  sandbox only intermittently, and a code-caused abnormal end in
+  any other shape still voids the match rather than lose it.
+  Those limits are known and stated here, not hidden.
 - Each lane gets one fresh sandbox (1 vCPU / 1 GiB, network
   blocked), deleted after the run. Sandbox creation fails closed:
   if the platform ever refused the network block, the executor

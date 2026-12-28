@@ -52,7 +52,19 @@ inside Convex and never enter a sandbox or the executor.
   Convex and the Daytona API. Sandbox creation fails closed — if
   the network block were ever refused, the worker refuses to run
   the code. The Daytona key never reaches the browser or the
-  Convex backend.
+  Convex backend. Abnormal ends are attributed by a retry, not
+  by the error's shape alone: if a lane's sandbox itself
+  disappears mid-run (Daytona's `SANDBOX_NOT_FOUND` /
+  `SANDBOX_NOT_RUNNING` errors, probed live), that gate is
+  retried once in a fresh sandbox — if the retry runs, the
+  platform lost the sandbox and the match continues; if the
+  fresh sandbox dies the same way on the same gate, the code
+  killed it, the run is scored as that code's own failure, and
+  the match finishes. Every other execution fault is an arena
+  fault and voids the match. One retry per gate is the whole
+  attribution test: it cannot catch a code that kills its
+  sandbox only intermittently, and a code-caused abnormal end in
+  any other shape still voids the match rather than lose it.
 
 ## Build log
 
@@ -80,3 +92,27 @@ inside Convex and never enter a sandbox or the executor.
   8-match cap now enforced on every entry path, practice/claim
   lease recovery, preset-match throttling, and the duel rematch
   lane swap this file previously claimed before it existed.
+- **2026-12-28 — Diff-audit follow-up.** A closure re-audit found
+  one sibling of the forgery paths above still open: a forged
+  result line whose `error` field carried a lone UTF-16 surrogate
+  made the worker's own report fail to encode, stranding the run
+  until the sweep voided the match. Result-line string fields are
+  now checked for UTF-8 encodability (an unrepresentable field
+  fails its own gates), and the report transport sanitizes every
+  payload string as a second barrier; the path is verified closed
+  against the live production deployment. The same entry states
+  the abnormal-end classification limit recorded under "How the
+  partners are used": measured shapes only, not proven
+  exhaustive.
+- **2026-12-28 — Diff-audit conditions (late-arriving review).**
+  One of the diff audit's review seats returned a conditional Go
+  with two conditions, both now implemented. (1) Attribution of a vanished
+  sandbox is decided by a fresh-sandbox retry of the gate, as
+  described under "How the partners are used" — an error's shape
+  alone no longer scores a run as the code's failure, so a
+  platform-side loss is not counted against submitted code.
+  (2) Preset-match dedupe no longer scans a window of recent
+  rooms: a single pointer row names the in-flight preset room,
+  so the dedupe holds no matter how many other rooms were
+  created since (the previous take(100) scan could be
+  overflowed).

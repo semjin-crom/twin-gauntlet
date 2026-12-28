@@ -112,6 +112,18 @@ export default defineSchema({
     count: v.number(),
   }).index("by_key", ["key"]),
 
+  // Preset-match dedupe pointer: a single state row naming the
+  // preset room currently in flight, so a burst of clicks joins that
+  // room. A pointer — not a scan over recent rooms — makes the
+  // dedupe independent of how many other rooms were created since
+  // (diff-audit follow-up: a review condition on Major-8; a scan
+  // window, however wide, can always be overflowed).
+  presetPointer: defineTable({
+    key: v.string(),
+    roomId: v.optional(v.id("rooms")),
+    updatedAt: v.number(),
+  }).index("by_key", ["key"]),
+
   // Executor liveness: the arena executor posts a heartbeat while it
   // is polling, so the lobby can tell live matches are available (and
   // offer a clearly-labelled recorded match when they are not).

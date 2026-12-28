@@ -92,10 +92,43 @@ _PROXY = (
 _http = httpx.Client(proxy=_PROXY, trust_env=False, timeout=30.0)
 
 
+def utf8_safe(text: str) -> str:
+    """Return `text` with anything UTF-8 cannot encode replaced.
+
+    A forged result line can carry lone UTF-16 surrogates (the JSON
+    escape "\\ud800") inside its string fields. Python strings hold
+    those fine, but this worker's report transport encodes JSON as
+    UTF-8 (httpx, ensure_ascii=False) and raises UnicodeEncodeError:
+    one poisoned field used to fail every report attempt, leave the
+    run claimed, and let the sweep void the match as an arena fault
+    (diff audit C-2 (a), sibling path). Replacing the unencodable
+    code points keeps the report landable — the value is garbage
+    either way and simply loses its gate."""
+    return text.encode("utf-8", errors="replace").decode(
+        "utf-8", errors="replace"
+    )
+
+
+def _payload_utf8_safe(value):
+    """Deep-apply utf8_safe to every string in a report payload, so
+    no field — result fields today, anything added tomorrow — can
+    break the report's encoding and strand a run."""
+    if isinstance(value, str):
+        return utf8_safe(value)
+    if isinstance(value, dict):
+        return {
+            utf8_safe(k) if isinstance(k, str) else k: _payload_utf8_safe(v)
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_payload_utf8_safe(v) for v in value]
+    return value
+
+
 def http_post(path: str, payload: dict) -> dict:
     resp = _http.post(
         SITE + path,
-        json=payload,
+        json=_payload_utf8_safe(payload),
         headers={"authorization": f"Bearer {TOKEN}"},
     )
     resp.raise_for_status()
@@ -150,6 +183,16 @@ def sanitize_error_name(name) -> str | None:
         # "error" value whose repr itself blows the stack; that is a
         # broken result line, not an arena fault (audit C-2 (a)).
         return None
+    try:
+        name.encode("utf-8")
+    except UnicodeEncodeError:
+        # A name that UTF-8 cannot represent at all (lone surrogates
+        # from a forged line's "error" field) is not a name; the
+        # caller treats an unrepresentable error value as a broken
+        # result line (diff audit C-2 (a), sibling path). The report
+        # transport additionally sanitizes every payload string, so
+        # this is defence in depth, not the only barrier.
+        return None
     if name in RESERVED_ERROR_NAMES:
         return f"{name} (in code)"
     return name
@@ -162,33 +205,58 @@ def is_timeout_error(e: Exception) -> bool:
 
 class SandboxGoneError(Exception):
     """The sandbox for this run ceased to exist mid-flight (deleted,
-    stopped, OOM-killed): a code-side abnormal end, not an arena
-    fault. Raised out of run_one_gate; execute_job turns this gate
-    and every remaining gate of the run into LoadError failures and
-    reports them normally, so the match is decided, not voided
-    (final audit C-2 (b))."""
+    stopped, OOM-killed). Raised out of run_one_gate; execute_job
+    does NOT immediately blame the code — the error's shape says the
+    sandbox is gone, not who made it gone. execute_job retries the
+    gate once in a fresh sandbox: if the retry runs, the platform
+    lost the first sandbox (transient, match continues); if the
+    fresh sandbox dies the same way on the same gate, the code
+    killed it, and only then is the run scored as the code's own
+    failure (this gate and every remaining gate become LoadError,
+    reported normally, so the match is decided, not voided).
+    (final audit C-2 (b); retry attribution per the diff audit's
+    conditions.)"""
 
 
 def is_sandbox_gone_error(e: Exception) -> bool:
     """True when a code_run failure says the sandbox itself is gone.
 
-    Measured shapes (2026-12-28, live probe): a deleted sandbox makes
-    code_run raise NotFoundException carrying Daytona error code
-    SANDBOX_NOT_FOUND; a stopped one raises BadRequestException with
-    SANDBOX_NOT_RUNNING. Submitted code can bring this about (e.g. by
-    exhausting the sandbox's memory until Daytona stops it), so these
-    are classified as the code's own abnormal end. Everything else
-    from the API — auth, rate limits, 5xx, transport failures — stays
-    an infra error: the arena, not the code, failed."""
-    text = f"{type(e).__name__}: {e}"
-    lowered = text.lower()
-    return (
-        "sandbox_not_found" in lowered
-        or "sandbox_not_running" in lowered
-        or "sandbox not found" in lowered
-        or "is the sandbox started" in lowered
-        or type(e).__name__ == "NotFoundException"
-    )
+    Measured shapes (2026-12-28, live probe over the executor's own
+    proxy-patched path): a deleted sandbox makes code_run raise
+    NotFoundException whose text carries Daytona error code
+    SANDBOX_NOT_FOUND; a stopped one raises BadRequestException
+    carrying SANDBOX_NOT_RUNNING. The matcher keys on exactly those
+    two error-code strings — not on the exception type name alone,
+    so a generic 404 from anywhere else in the stack can never be
+    mistaken for a vanished sandbox (the diff audit's review noted
+    the type-name branch was broader than the measured shapes).
+    This matcher only decides that the gate earns a fresh-sandbox
+    retry (see SandboxGoneError) — attribution is decided by
+    whether the retry dies the same way. Everything that does not
+    match — auth, rate limits, 5xx, transport failures — stays an
+    infra error: the arena, not the code, failed."""
+    lowered = f"{type(e).__name__}: {e}".lower()
+    return "sandbox_not_found" in lowered or "sandbox_not_running" in lowered
+
+
+def open_sandbox(client):
+    """Create a sandbox and refuse it unless the network block is in
+    place: isolation is a precondition for running submitted code.
+    A refusal raises (an arena fault); the caller deletes the
+    sandbox. Used for the initial sandbox and for the one
+    fresh-sandbox retry after a sandbox-gone failure."""
+    rec: dict = {}
+    sandbox = create_sandbox(client, rec)
+    if rec.get("networkBlockAll") is not True:
+        try:
+            sandbox.delete()
+        except Exception:  # noqa: BLE001 — refusal stands either way
+            pass
+        raise RuntimeError(
+            "sandbox created without network_block_all; refusing to run"
+        )
+    patch_sandbox_proxy(sandbox)
+    return sandbox
 
 
 # A gate's function time is measured inside the sandbox around the
@@ -235,7 +303,12 @@ def run_one_gate(sandbox, code: str, function_name: str, arg) -> dict:
     report (audit C-2). The validation itself never raises: parsing
     is guarded against RecursionError (deeply nested forged JSON) and
     the timing goes through validated_ms, so a hostile line cannot
-    crash its way into an arena fault (final audit C-2 (a))."""
+    crash its way into an arena fault (final audit C-2 (a)). String
+    fields are also checked for UTF-8 encodability — a lone surrogate
+    in `error` or `valueJson` makes the line a LoadError here, and
+    the report transport sanitizes payloads as a second barrier —
+    so no field of a forged line can break the report itself and
+    strand the run into an infra void (diff audit C-2 (a))."""
     src = RUNNER.format(
         code=code,
         fname=json.dumps(function_name),
@@ -270,7 +343,29 @@ def run_one_gate(sandbox, code: str, function_name: str, arg) -> dict:
         # used to make the Convex report fail (or crash validation)
         # and void the match. Treat it as a broken result instead.
         return {"valueJson": None, "errorName": "LoadError", "functionMs": 0.0}
+    raw_error = parsed.get("error")
+    error_name = sanitize_error_name(raw_error)
+    if raw_error and error_name is None:
+        # The line claims an error whose name cannot even be
+        # represented (lone surrogates, pathological nesting): the
+        # line is broken, not a result. Fail the gate as LoadError
+        # instead of letting the value anywhere near the report
+        # (diff audit C-2 (a), sibling path).
+        return {"valueJson": None, "errorName": "LoadError", "functionMs": 0.0}
     value_json = parsed.get("valueJson")
+    if isinstance(value_json, str):
+        try:
+            value_json.encode("utf-8")
+        except UnicodeEncodeError:
+            # A genuine runner line is pure ASCII (json.dumps with
+            # ensure_ascii); a valueJson that UTF-8 cannot encode
+            # did not come from the runner. Broken line, same as
+            # above — never a poisoned report.
+            return {
+                "valueJson": None,
+                "errorName": "LoadError",
+                "functionMs": 0.0,
+            }
     if value_json is not None and (
         not isinstance(value_json, str) or len(value_json) > VALUE_JSON_MAX
     ):
@@ -281,7 +376,7 @@ def run_one_gate(sandbox, code: str, function_name: str, arg) -> dict:
         }
     return {
         "valueJson": value_json,
-        "errorName": sanitize_error_name(parsed.get("error")),
+        "errorName": error_name,
         "functionMs": ms,
     }
 
@@ -319,22 +414,15 @@ def execute_job(client, job: dict) -> None:
         target["claimEpoch"] = job["claimEpoch"]
     sandbox = None
     try:
-        rec: dict = {}
-        sandbox = create_sandbox(client, rec)
-        if rec.get("networkBlockAll") is not True:
-            # Isolation is a precondition for running submitted code.
-            # Fail as an arena fault; the sandbox is deleted below.
-            raise RuntimeError(
-                "sandbox created without network_block_all; refusing to run"
-            )
-        patch_sandbox_proxy(sandbox)
+        sandbox = open_sandbox(client)
         results = []
         sandbox_gone = False
         for arg in job["inputs"]:
             if sandbox_gone:
-                # The sandbox died on an earlier gate; the remaining
-                # gates never ran. They fail as LoadError so the match
-                # is still decided on the gates that did run.
+                # The code killed two sandboxes on an earlier gate;
+                # the remaining gates never ran. They fail as
+                # LoadError so the match is still decided on the
+                # gates that did run.
                 results.append(
                     {"valueJson": None, "errorName": "LoadError", "functionMs": 0.0}
                 )
@@ -344,15 +432,51 @@ def execute_job(client, job: dict) -> None:
                     run_one_gate(sandbox, job["code"], job["functionName"], arg)
                 )
             except SandboxGoneError as gone:
+                # Attribution by retry (diff audit condition
+                # on C-2 (b)): the error says the sandbox is gone,
+                # not who made it gone. Retry this gate once in a
+                # fresh sandbox. If the retry runs, the platform
+                # lost the first sandbox — adopt the fresh one and
+                # continue. If the fresh sandbox dies the same way
+                # on the same gate, the code killed it: score the
+                # run as the code's own failure.
                 print(
                     f"[executor] {kind}: sandbox vanished mid-run ({gone}); "
-                    "remaining gates fail as LoadError",
+                    "retrying the gate once in a fresh sandbox",
                     flush=True,
                 )
-                sandbox_gone = True
-                results.append(
-                    {"valueJson": None, "errorName": "LoadError", "functionMs": 0.0}
-                )
+                fresh = open_sandbox(client)
+                dead, sandbox = sandbox, fresh
+                try:
+                    dead.delete()
+                except Exception:  # noqa: BLE001 — it is gone already
+                    pass
+                try:
+                    results.append(
+                        run_one_gate(
+                            sandbox, job["code"], job["functionName"], arg
+                        )
+                    )
+                    print(
+                        f"[executor] {kind}: retry ran; "
+                        "the platform lost the first sandbox",
+                        flush=True,
+                    )
+                except SandboxGoneError:
+                    print(
+                        f"[executor] {kind}: fresh sandbox died the same "
+                        "way; the code killed it — remaining gates "
+                        "fail as LoadError",
+                        flush=True,
+                    )
+                    sandbox_gone = True
+                    results.append(
+                        {
+                            "valueJson": None,
+                            "errorName": "LoadError",
+                            "functionMs": 0.0,
+                        }
+                    )
         if report_results({**target, "sandboxId": sandbox.id, "results": results}):
             print(f"[executor] {kind} done: {len(results)} gates", flush=True)
         else:

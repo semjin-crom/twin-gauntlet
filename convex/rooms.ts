@@ -164,31 +164,58 @@ export const createRoom = mutation({
 const PRESET_DEDUPE_MS = 120_000;
 const PRESET_DAILY_CAP = 100;
 
-async function newestPresetRoom(
+async function presetInFlightRoom(
   ctx: { db: DatabaseReader },
 ): Promise<Doc<"rooms"> | null> {
-  // Only a preset match still in flight is a dedupe target. A
-  // finished one must NOT swallow the next click: the preset match
-  // is the judges' main path, and after a verdict the button has to
-  // start a fresh live match, not reopen the carved record as if it
-  // were still running (final audit R-1 — the finished-inclusive
-  // dedupe was a regression introduced by the Major-8 throttle).
-  // The scan takes a wide window per status: a narrow take() here
-  // let a burst of non-preset rooms push the newest preset out of
-  // the window and silently defeat the dedupe (audit Major-8 note).
-  let newest: Doc<"rooms"> | null = null;
-  for (const status of ["waiting", "preparing", "running"] as const) {
-    const rooms = await ctx.db
-      .query("rooms")
-      .withIndex("by_status_created", (q) => q.eq("status", status))
-      .order("desc")
-      .take(100);
-    for (const room of rooms) {
-      if (room.mode !== "preset") continue;
-      if (!newest || room.createdAt > newest.createdAt) newest = room;
-    }
+  // The dedupe target is whatever the preset pointer names — a
+  // single state row, not a scan over recent rooms. A scan window
+  // (take(5), then take(100)) could always be overflowed by a burst
+  // of other rooms created after the preset, silently defeating the
+  // dedupe (audit Major-8; the window-free pointer is the diff
+  // audit's condition). Only a preset match still in flight
+  // counts: a finished one must NOT swallow the next click — after
+  // a verdict the button has to start a fresh live match, not
+  // reopen the carved record as if it were still running (final
+  // audit R-1 — the finished-inclusive dedupe was a regression
+  // introduced by the Major-8 throttle).
+  const pointer = await ctx.db
+    .query("presetPointer")
+    .withIndex("by_key", (q) => q.eq("key", "current"))
+    .unique();
+  if (!pointer?.roomId) return null;
+  const room = await ctx.db.get("rooms", pointer.roomId);
+  if (!room || room.mode !== "preset") return null;
+  if (
+    room.status !== "waiting" &&
+    room.status !== "preparing" &&
+    room.status !== "running"
+  ) {
+    return null;
   }
-  return newest;
+  return room;
+}
+
+async function pointPresetAt(ctx: MutationCtx, roomId: Id<"rooms">) {
+  // Writing the one pointer row is also the serialization point:
+  // two createPresetMatch mutations racing both touch this row, so
+  // Convex's optimistic concurrency makes one retry and see the
+  // other's room instead of spawning a second match.
+  const existing = await ctx.db
+    .query("presetPointer")
+    .withIndex("by_key", (q) => q.eq("key", "current"))
+    .unique();
+  if (existing) {
+    await ctx.db.patch("presetPointer", existing._id, {
+      roomId,
+      updatedAt: Date.now(),
+    });
+  } else {
+    await ctx.db.insert("presetPointer", {
+      key: "current",
+      roomId,
+      updatedAt: Date.now(),
+    });
+  }
 }
 
 /**
@@ -203,12 +230,12 @@ export const createPresetMatch = mutation({
   handler: async (ctx) => {
     const problem = getProblem(PRESET_MATCH.problemId);
     if (!problem) throw new Error("Unknown problem.");
-    const recent = await newestPresetRoom(ctx);
+    const recent = await presetInFlightRoom(ctx);
     if (recent && Date.now() - recent.createdAt < PRESET_DEDUPE_MS) {
       // A preset match is in flight right now: send this click to
       // the same room instead of spending another match. Finished
-      // rooms never reach this branch (see newestPresetRoom), so a
-      // click after a verdict starts a new match.
+      // rooms never reach this branch (see presetInFlightRoom), so
+      // a click after a verdict starts a new match.
       return { code: recent.code };
     }
     const presetCount = await bumpDailyCounter(ctx, "preset");
@@ -236,6 +263,10 @@ export const createPresetMatch = mutation({
       createdAt: now,
       expiresAt: now + ROOM_TTL_MS,
     });
+    // Name the new room as the in-flight preset before anything
+    // else can interleave: later clicks join this room via the
+    // pointer (see presetInFlightRoom).
+    await pointPresetAt(ctx, roomId);
     await ctx.db.insert("submissions", {
       roomId,
       side: "left",
