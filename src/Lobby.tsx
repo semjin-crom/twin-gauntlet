@@ -22,7 +22,13 @@ export default function Lobby({ sessionId, goRoom }: LobbyProps) {
   const [mode, setMode] = useState<"duel" | "baseline">("duel");
   const [joinCode, setJoinCode] = useState("");
   const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  // Which action is waiting on its mutation (and the room transition that
+  // follows it). Each button shows its own waiting label while it runs, so
+  // a press never looks unanswered.
+  const [busyAction, setBusyAction] = useState<
+    "preset" | "create" | "join" | null
+  >(null);
+  const busy = busyAction !== null;
 
   // The flagship trial (merge intervals) leads the list; it is also
   // the preset match's trial, so the lobby has one face.
@@ -34,14 +40,14 @@ export default function Lobby({ sessionId, goRoom }: LobbyProps) {
 
   const doPreset = async () => {
     setError(null);
-    setBusy(true);
+    setBusyAction("preset");
     try {
       const { code } = await createPresetMatch({});
       goRoom(code);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not start the match.");
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
@@ -51,7 +57,7 @@ export default function Lobby({ sessionId, goRoom }: LobbyProps) {
 
   const doCreate = async () => {
     setError(null);
-    setBusy(true);
+    setBusyAction("create");
     try {
       storeName(name);
       const { code } = await createRoom({
@@ -64,13 +70,13 @@ export default function Lobby({ sessionId, goRoom }: LobbyProps) {
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not create the room.");
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
   const doJoin = async () => {
     setError(null);
-    setBusy(true);
+    setBusyAction("join");
     try {
       storeName(name);
       const clean = joinCode.trim().toUpperCase();
@@ -79,7 +85,7 @@ export default function Lobby({ sessionId, goRoom }: LobbyProps) {
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not join that room.");
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
@@ -115,9 +121,12 @@ export default function Lobby({ sessionId, goRoom }: LobbyProps) {
             className="btn-primary"
             onClick={doPreset}
             disabled={busy}
+            aria-busy={busyAction === "preset"}
             type="button"
           >
-            Run the preset match now
+            {busyAction === "preset"
+              ? "Opening the arena…"
+              : "Run the preset match now"}
           </button>
         ) : hasRecord ? (
           <>
@@ -202,9 +211,10 @@ export default function Lobby({ sessionId, goRoom }: LobbyProps) {
           className="btn-primary"
           onClick={doCreate}
           disabled={busy}
+          aria-busy={busyAction === "create"}
           type="button"
         >
-          Create room
+          {busyAction === "create" ? "Carving the room…" : "Create room"}
         </button>
       </section>
 
@@ -225,9 +235,10 @@ export default function Lobby({ sessionId, goRoom }: LobbyProps) {
             className="btn-primary"
             onClick={doJoin}
             disabled={busy || joinCode.trim().length < 4}
+            aria-busy={busyAction === "join"}
             type="button"
           >
-            Join
+            {busyAction === "join" ? "Opening the gate…" : "Join"}
           </button>
         </div>
       </section>
