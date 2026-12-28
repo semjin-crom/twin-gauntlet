@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""Twin Gauntlet — arena executor worker.
+
+Claims queued runs from the Convex deployment (token-guarded HTTP
+routes), executes submitted Python code gate-by-gate in Daytona
+sandboxes, and reports raw return values back. Expectations never
+enter the sandbox and never pass through this worker: Convex compares.
+
+Run it through the Daytona connector wrapper so the API key surrogate
+is in the child environment (never the real key, never logged):
+
+  TG_EXECUTOR_TOKEN=<bridge token> \
+  python3 <vault-key-helper> \
+    <python-with-daytona-sdk> \
+    executor.py
+
+Environment:
+  TG_CONVEX_SITE     Convex site URL (default: the dev deployment)
+  TG_EXECUTOR_TOKEN  bridge token matching the deployment's EXECUTOR_TOKEN
+  TG_POLL_SEC        idle poll interval (default 2)
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+sys.path.insert(
+    0,
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "spike"),
+)
+from spike import build_client, create_sandbox, patch_sandbox_proxy  # noqa: E402
+
+import httpx  # noqa: E402
+
+SITE = os.environ.get("TG_CONVEX_SITE", "https://outgoing-snail-557.convex.site")
+TOKEN = os.environ.get("TG_EXECUTOR_TOKEN", "")
+POLL_SEC = float(os.environ.get("TG_POLL_SEC", "2"))
+CODE_RUN_TIMEOUT_SEC = 20
+
+RUNNER = """
+import base64, json, time
+{code}
+_fn = globals().get({fname})
+_arg = json.loads(base64.b64decode({arg_b64}).decode("utf-8"))
+if _fn is None:
+    print(json.dumps({{"valueJson": None, "error": "FunctionMissing", "ms": 0.0}}))
+else:
+    _t0 = time.monotonic_ns()
+    try:
+        _val = _fn(_arg)
+        _err = None
+    except Exception as _e:
+        _val, _err = None, type(_e).__name__
+    _ms = (time.monotonic_ns() - _t0) / 1e6
+    if _err is not None:
+        print(json.dumps({{"valueJson": None, "error": _err, "ms": _ms}}))
+    else:
+        try:
+            _vj = json.dumps(_val)
+        except (TypeError, ValueError):
+            _vj, _err = None, "UnserializableResult"
+        print(json.dumps({{"valueJson": _vj, "error": _err, "ms": _ms}}))
+"""
+
+
+# Convex HTTP transport: one shared client with the proxy named
+# explicitly. A default trust_env client fails on this VM (the
+# NO_PROXY list contains entries httpx cannot parse, and the proxy
+# answers 407 to the env-derived configuration), while the explicit
+# proxy URL works — verified live after the 2026-12-28 VM reboot
+# changed the proxy's behavior. The Daytona SDK path is unaffected
+# (spike.patch_sandbox_proxy handles its own proxy wiring).
+_PROXY = (
+    os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy") or None
+)
+_http = httpx.Client(proxy=_PROXY, trust_env=False, timeout=30.0)
+
+
+def http_post(path: str, payload: dict) -> dict:
+    resp = _http.post(
+        SITE + path,
+        json=payload,
+        headers={"authorization": f"Bearer {TOKEN}"},
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
+def claim() -> dict | None:
+    data = http_post("/executor/claim", {})
+    return data.get("job")
+
+
+def report(payload: dict) -> None:
+    http_post("/executor/report", payload)
+
+
+def is_timeout_error(e: Exception) -> bool:
+    text = f"{type(e).__name__}: {e}"
+    return "408" in text or "timeout" in text.lower()
+
+
+def run_one_gate(sandbox, code: str, function_name: str, arg) -> dict:
+    """One code_run for one gate. Code-side failures come back in-band;
+    only API-level problems raise (timeout is converted to a gate
+    failure, everything else propagates as an infra error)."""
+    src = RUNNER.format(
+        code=code,
+        fname=json.dumps(function_name),
+        arg_b64=json.dumps(
+            base64.b64encode(json.dumps(arg).encode("utf-8")).decode("ascii")
+        ),
+    )
+    try:
+        resp = sandbox.process.code_run(src, timeout=CODE_RUN_TIMEOUT_SEC)
+    except Exception as e:  # noqa: BLE001
+        if is_timeout_error(e):
+            return {"valueJson": None, "errorName": "Timeout", "functionMs": 0.0}
+        raise
+    lines = [ln for ln in (resp.result or "").strip().splitlines() if ln.strip()]
+    if not lines:
+        return {"valueJson": None, "errorName": "NoResult", "functionMs": 0.0}
+    try:
+        parsed = json.loads(lines[-1])
+    except (ValueError, TypeError):
+        # The code failed to load (syntax error, top-level raise, ...):
+        # the traceback is the last output, not our JSON line.
+        return {"valueJson": None, "errorName": "LoadError", "functionMs": 0.0}
+    if not isinstance(parsed, dict) or "error" not in parsed:
+        return {"valueJson": None, "errorName": "LoadError", "functionMs": 0.0}
+    return {
+        "valueJson": parsed.get("valueJson"),
+        "errorName": parsed.get("error"),
+        "functionMs": float(parsed.get("ms") or 0.0),
+    }
+
+
+def execute_job(client, job: dict) -> None:
+    kind = job["kind"]
+    target = (
+        {"kind": "match", "runId": job["runId"]}
+        if kind == "match"
+        else {"kind": "practice", "practiceId": job["practiceId"]}
+    )
+    sandbox = None
+    try:
+        rec: dict = {}
+        sandbox = create_sandbox(client, rec)
+        patch_sandbox_proxy(sandbox)
+        results = [
+            run_one_gate(sandbox, job["code"], job["functionName"], arg)
+            for arg in job["inputs"]
+        ]
+        report({**target, "sandboxId": sandbox.id, "results": results})
+        print(f"[executor] {kind} done: {len(results)} gates", flush=True)
+    except Exception as e:  # noqa: BLE001 — report as infra, keep looping
+        message = f"{type(e).__name__}: {str(e)[:200]}"
+        try:
+            report({**target, "infraError": message})
+        except Exception as report_error:  # noqa: BLE001
+            print(f"[executor] infra report failed: {report_error}", flush=True)
+        print(f"[executor] {kind} infra error: {message}", flush=True)
+    finally:
+        if sandbox is not None:
+            try:
+                sandbox.delete()
+            except Exception as e:  # noqa: BLE001
+                print(f"[executor] sandbox delete failed: {e}", flush=True)
+
+
+def heartbeat() -> None:
+    """Best-effort liveness post: the deployment shows live matches as
+    available only while these keep arriving (see rooms.arenaStatus)."""
+    try:
+        http_post("/executor/heartbeat", {})
+    except Exception:  # noqa: BLE001 — liveness must never kill the loop
+        pass
+
+
+def main() -> int:
+    if not TOKEN:
+        print("TG_EXECUTOR_TOKEN is not set; aborting.", file=sys.stderr)
+        return 2
+    if not os.environ.get("DAYTONA_API_KEY"):
+        print("DAYTONA_API_KEY is not set; run via with_daytona_key.py.", file=sys.stderr)
+        return 2
+    client = build_client()
+    print(f"[executor] polling {SITE}", flush=True)
+    last_beat = 0.0
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = []
+        while True:
+            if time.time() - last_beat > 30:
+                last_beat = time.time()
+                heartbeat()
+            futures = [f for f in futures if not f.done()]
+            if len(futures) < 2:
+                try:
+                    job = claim()
+                except Exception as e:  # noqa: BLE001
+                    print(f"[executor] claim failed: {e}", flush=True)
+                    job = None
+                if job:
+                    futures.append(pool.submit(execute_job, client, job))
+                    continue
+            time.sleep(POLL_SEC)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

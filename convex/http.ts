@@ -1,0 +1,104 @@
+import { httpRouter } from "convex/server";
+import { registerStaticRoutes } from "@convex-dev/static-hosting";
+import { components, internal } from "./_generated/api";
+import { httpAction } from "./_generated/server";
+import { env } from "./_generated/server";
+
+const http = httpRouter();
+
+// Serve the built frontend (uploaded by @convex-dev/static-hosting) from
+// this same deployment, so the live app lives at <deployment>.convex.site.
+registerStaticRoutes(http, components.staticHosting);
+
+// --- Arena executor bridge -------------------------------------------------
+// The executor worker holds the Daytona credential (Secure Vault /
+// connector) and runs submitted code in sandboxes. It claims work and
+// reports raw results through these two token-guarded routes. The token
+// is an app-internal bridge secret set with `npx convex env set`.
+
+function authorized(request: Request): boolean {
+  const token = env.EXECUTOR_TOKEN;
+  if (!token) return false;
+  const header = request.headers.get("authorization") ?? "";
+  return header === `Bearer ${token}`;
+}
+
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+http.route({
+  path: "/executor/claim",
+  method: "POST",
+  handler: httpAction(async (ctx, request) => {
+    if (!authorized(request)) return json({ error: "unauthorized" }, 401);
+    const job = await ctx.runMutation(internal.executor.claim, {});
+    if (!job) return json({ job: null });
+    return json({ job });
+  }),
+});
+
+http.route({
+  path: "/executor/heartbeat",
+  method: "POST",
+  handler: httpAction(async (ctx, request) => {
+    if (!authorized(request)) return json({ error: "unauthorized" }, 401);
+    await ctx.runMutation(internal.executor.heartbeat, {});
+    return json({ ok: true });
+  }),
+});
+
+http.route({
+  path: "/executor/report",
+  method: "POST",
+  handler: httpAction(async (ctx, request) => {
+    if (!authorized(request)) return json({ error: "unauthorized" }, 401);
+    let body: {
+      kind?: string;
+      runId?: string;
+      practiceId?: string;
+      sandboxId?: string;
+      results?: {
+        valueJson: string | null;
+        errorName: string | null;
+        functionMs: number;
+      }[];
+      infraError?: string;
+    };
+    try {
+      body = (await request.json()) as typeof body;
+    } catch {
+      return json({ error: "bad json" }, 400);
+    }
+    if (body.infraError) {
+      await ctx.runMutation(internal.executor.reportInfra, {
+        runId: body.runId as never,
+        practiceId: body.practiceId as never,
+        message: body.infraError,
+      });
+      return json({ ok: true });
+    }
+    if (!body.results) return json({ error: "missing results" }, 400);
+    if (body.kind === "practice" && body.practiceId) {
+      await ctx.runMutation(internal.executor.reportPractice, {
+        practiceId: body.practiceId as never,
+        results: body.results,
+      });
+      return json({ ok: true });
+    }
+    if (body.runId) {
+      await ctx.runMutation(internal.executor.reportMatchRun, {
+        runId: body.runId as never,
+        sandboxId: body.sandboxId,
+        results: body.results,
+      });
+      return json({ ok: true });
+    }
+    return json({ error: "missing target" }, 400);
+  }),
+});
+
+export default http;
