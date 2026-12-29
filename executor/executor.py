@@ -308,9 +308,12 @@ class SandboxGoneError(Exception):
 #     stops renewing and settles the run as an arena fault
 #     instead of holding the claim. The cap is checked at gate
 #     boundaries, so a gate or report already in flight when
-#     the budget runs out still lands: a run can settle
-#     normally just past the cap. The same-gate retry after a
-#     disappearance is wider still: it starts from inside the
+#     the budget runs out can still land, and can settle only
+#     while the run's state and claim epoch are still valid
+#     and the report itself succeeds: a run can settle
+#     normally just past the cap on those conditions. The
+#     same-gate retry after a disappearance is wider still:
+#     it starts from inside the
 #     gate loop (fresh sandbox, same gate, then the report)
 #     without a fresh budget check, so it can begin just past
 #     the cap and run to settlement — which counts only while
@@ -619,9 +622,11 @@ class LeaseKeeper(threading.Thread):
     arena fault at the next gate boundary instead of starting
     another gate. (The cap is a gate-boundary check, not an
     interrupt: a settlement already in flight when the budget
-    runs out still lands, and if it lands after the final
-    renewal's lease has lapsed, the generation fence keeps it
-    from crossing a newer claim's results. The same-gate retry
+    runs out can still land, but it settles only if the
+    generation fence still admits it — if it lands after the
+    final renewal's lease has lapsed, the fence keeps it
+    from crossing a newer claim's results and the settlement
+    is dropped instead. The same-gate retry
     after a disappearance is not a new gate start through that
     check either: it begins inside the gate loop without a
     fresh budget check and can straddle the cap the same way.)"""

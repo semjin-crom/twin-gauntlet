@@ -129,7 +129,11 @@ the browser and the Convex backend never see it.
   run as an arena fault instead of starting another gate. The
   cap is a gate-boundary check, not an interrupt: a final
   gate, or the report itself, that straddles the 600 s mark
-  still settles normally. One more path straddles it: if a
+  can still settle normally — but only while the run is
+  still claimed under its original epoch and the report
+  itself succeeds; a settlement the generation fence turns
+  away, or whose report never lands, settles nothing. One
+  more path straddles it: if a
   gate's sandbox vanishes just before the cap, the same-gate
   retry (fresh sandbox, same gate, then the report) starts
   from inside the gate loop without a fresh budget check, so

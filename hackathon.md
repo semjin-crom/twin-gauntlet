@@ -64,11 +64,14 @@ inside Convex and never enter a sandbox or the executor.
   — checked at each gate boundary, past which the worker
   settles it as an arena fault instead of starting another
   gate (the cap is a gate-boundary check, not an interrupt:
-  a gate or report already in flight at the cap still lands,
+  a gate or report already in flight at the cap can still
+  land — and can settle only while the run is still claimed
+  under its original epoch and the report itself succeeds —
   and the same-gate retry after a disappearance starts from
   inside the gate loop without a fresh budget check, so it
   can begin just past the cap too — either way a run can
-  settle normally just past it) — and a worker
+  settle normally just past it, on those same conditions)
+  — and a worker
   that dies outright leaves runs that
   become reclaimable within one lease of the last renewal.
   Sandbox creation fails closed — if the network block were
@@ -230,8 +233,10 @@ inside Convex and never enter a sandbox or the executor.
   stale lease-arithmetic comments now describe the renewal
   contract, and the 600-second cap is stated as the
   gate-boundary check it is — a gate or report in flight at
-  the cap still lands. (4) The classification's documented
-  widths now match the implementation: the "(408)"
+  the cap can still land, on the settlement conditions the
+  cap's own statement carries. (4) The classification's
+  documented widths now match the implementation: the
+  "(408)"
   mark is anchored to the start of the exception's own string
   form (a prefix, as documented, not a substring anywhere in
   the text), and the sandbox-gone matcher's platform shape
@@ -263,3 +268,14 @@ inside Convex and never enter a sandbox or the executor.
   sentence is narrowed to what the code does: a rematch
   keeps the old room's verdict and runs and only records the
   new room's id there.
+- **2026-12-29 — Settlement wording qualified.** Two
+  settlement phrases that could be read as unconditional —
+  "still settles normally" (README) and "still lands"
+  (this file, and the worker's contract comment and
+  LeaseKeeper docstring) — now carry their conditions in
+  the sentence itself, with no behaviour change. A gate or
+  report in flight at the 600-second cap can still land,
+  and can settle only while the run is still claimed under
+  its original epoch and the report itself succeeds; a
+  settlement the generation fence turns away, or whose
+  report never lands, settles nothing.
